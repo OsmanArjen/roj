@@ -1,0 +1,186 @@
+#include <asset/resource.h>
+#include <asset/texture.h>
+#include <asset/model.h>
+
+#include <gfx/resource.h>
+
+#include <entity/transform.h>
+#include <entity/animation.h>
+
+#include <entt/container/dense_map.hpp>
+#include <entt/core/hashed_string.hpp>
+#include <entt/entity/handle.hpp>
+#include <entt/entity/registry.hpp>
+
+#include <assimp/GltfMaterial.h>
+
+#define GLM_ENABLE_EXPERIMENTAL
+#include <glm/gtx/matrix_decompose.hpp>
+
+#include <algorithm>
+
+namespace {
+    using texture_res_t = std::shared_ptr<bimg::ImageContainer>;
+    roj::GfxPbrMaterial convertMaterial(entt::registry& reg, roj::ModelAsset& model, std::shared_ptr<aiMaterial> aimat) {
+        auto load = [&](aiTextureType type) -> entt::entity{
+            if (aimat->GetTextureCount(type) == 0)
+                return entt::null;
+
+            aiString name;
+            aimat->GetTexture(type, 0, &name);
+            
+            const auto parentPath = (name.data[0] == '*') ? model.modelPath : model.assetPath;
+            const std::string strkey =  (std::filesystem::path(parentPath) / name.C_Str()).string();
+            const entt::id_type key = entt::hashed_string(strkey.c_str());
+
+            auto cached = roj::resourceFind<texture_res_t>(reg, key);
+            if (cached != entt::null) return cached;
+            return roj::resourceLoad<texture_res_t>(reg, key, std::filesystem::path(model.assetPath) / name.C_Str());
+        };
+
+        roj::GfxPbrMaterial material;
+        material.albedo = load(aiTextureType_BASE_COLOR);
+        material.normal = load(aiTextureType_NORMALS);
+        material.metallicRoughness = load(aiTextureType_GLTF_METALLIC_ROUGHNESS);
+        material.emissive = load(aiTextureType_EMISSIVE);
+        material.occlusion = load(aiTextureType_LIGHTMAP);
+        aiColor4D color;
+        if (aimat->Get(AI_MATKEY_BASE_COLOR, color) == AI_SUCCESS)
+            material.baseColor = { color.r, color.g, color.b, color.a };
+
+        aiColor3D emissive;
+        if (aimat->Get(AI_MATKEY_COLOR_EMISSIVE, emissive) == AI_SUCCESS)
+            material.emissiveFactor = { emissive.r, emissive.g, emissive.b };
+
+        aimat->Get(AI_MATKEY_METALLIC_FACTOR, material.metallicFactor);
+        aimat->Get(AI_MATKEY_ROUGHNESS_FACTOR, material.roughnessFactor);
+
+        aiString alphaMode;
+        if (aimat->Get(AI_MATKEY_GLTF_ALPHAMODE, alphaMode) == AI_SUCCESS) {
+            std::string_view modeStr(alphaMode.C_Str());
+            roj::GfxAlphaMode mode;
+            if (modeStr == "MASK") 
+                mode = roj::GfxAlphaMode::Mask;
+            else if (modeStr == "BLEND") 
+                mode = roj::GfxAlphaMode::Blend;
+            else
+                mode = roj::GfxAlphaMode::Opaque;
+            material.alphaMode = mode;
+        }
+
+        float alphaCutoff; 
+        if (aimat->Get(AI_MATKEY_GLTF_ALPHACUTOFF, alphaCutoff) == AI_SUCCESS)
+            material.alphaCutoff = alphaCutoff;
+        
+        bool twoside;
+        if (aimat->Get(AI_MATKEY_TWOSIDED, twoside) == AI_SUCCESS)
+            material.doubleSided = twoside;
+        return material;
+    }
+
+    void loadEmbeddeds(roj::ModelScene& scene, entt::registry& reg, const roj::ModelAsset& asset) {
+        for (uint32_t i = 0; i < asset.embedded.size(); i++) {
+            const std::string strkey = (std::filesystem::path(scene.modelPath) / ("*" + std::to_string(i))).string();
+            const entt::id_type key = entt::hashed_string(strkey.c_str());
+            roj::resourceLoad<texture_res_t>(reg, key, std::cref(asset.embedded[i]));
+        }
+    }
+
+    void loadMaterials(roj::ModelScene& scene, entt::registry& reg, roj::ModelAsset& asset) {
+        for (uint32_t i = 0; i < asset.materials.size(); i++) {
+            scene.materials[i] = convertMaterial(reg, asset, asset.materials[i]);
+        }
+    }
+
+    void loadMeshes(roj::ModelScene& scene, entt::registry& reg, const roj::ModelAsset& asset) {
+        for (uint32_t i = 0; i < asset.meshes.size(); i++){
+            scene.meshes[i] = reg.create();
+            reg.emplace<roj::GfxMeshData>(scene.meshes[i], std::move(asset.meshes[i]));
+        }
+    }
+    void loadAnimations(roj::ModelScene& scene, entt::registry& reg, const roj::ModelAsset& asset) {
+        for (uint32_t i = 0; i < asset.animations.size(); i++) {
+            scene.animations[i] = reg.create();
+            reg.emplace<roj::AnimationClip>(scene.animations[i], std::move(asset.animations[i]));
+        }
+    }
+
+    roj::Transform decomposeLocal(const glm::mat4& local) {
+        roj::Transform transform{};
+        glm::vec3 skew;
+        glm::vec4 perspective;
+        glm::decompose(local, transform.scale, transform.rotation, transform.position, skew, perspective);
+        return transform;
+    }
+
+    std::vector<entt::entity> instantiateNodes(entt::registry& reg, const roj::ModelScene& model,
+        entt::entity rootEntity) {
+        const roj::NodeTable& nodes = model.nodes;
+
+        std::vector<entt::entity> nodeEntities(nodes.names.size());
+        nodeEntities[0] = rootEntity;
+        reg.create(nodeEntities.begin() + 1, nodeEntities.end());
+        for (size_t row = 0; row < nodes.names.size(); row++) {
+            const entt::entity entity = nodeEntities[row];
+            const entt::entity parentEntity = nodes.parents[row] == entt::null
+                ? entt::entity{ entt::null }
+            : nodeEntities[nodes.parents[row]];
+
+            reg.emplace<std::string>(entity, nodes.names[row]);
+            reg.emplace<roj::Transform>(entity, decomposeLocal(nodes.locals[row]));
+            roj::Transform::attach(reg, entity, parentEntity);
+
+            if (nodes.meshes[row] != entt::null) {
+                reg.emplace<roj::GfxMeshInstance>(entity, model.meshes[nodes.meshes[row]]);
+                if (nodes.skinned[row])
+                    reg.emplace<roj::SkinPalette>(entity, roj::SkinPalette{ rootEntity, std::vector<glm::mat4>(model.joints.size(), glm::mat4(1.0f)) });
+                if (nodes.materials[row] != entt::null)
+                    reg.emplace<roj::GfxPbrMaterial>(entity, model.materials[nodes.materials[row]]);
+            }
+        }
+        return nodeEntities;
+    }
+
+} 
+
+namespace roj {
+
+    void ModelAsset::on_construct(entt::registry& reg, const entt::entity asset_e) {
+        ModelAsset& asset = reg.get<ModelAsset>(asset_e);
+        ModelScene scene;
+        scene.modelPath = asset.modelPath;
+        scene.assetPath = (asset.assetPath.empty() ? asset.modelPath : asset.assetPath);
+        scene.log = asset.log;
+        scene.nodes = std::move(asset.nodes);
+        scene.joints = std::move(asset.joints);
+        scene.meshes.resize(asset.meshes.size());
+        scene.materials.resize(asset.materials.size());
+        scene.animations.resize(asset.animations.size());
+
+        loadMeshes(scene, reg, asset);
+        loadAnimations(scene, reg, asset);
+        loadEmbeddeds(scene, reg, asset);
+        loadMaterials(scene, reg, asset);
+        reg.emplace<ModelScene>(asset_e, scene);
+    }
+
+    void instantiateModel(entt::handle root, const ModelScene& model) {
+        if (model.nodes.names.empty())
+            return;
+        entt::registry& reg = *root.registry();
+        entt::entity sceneRoot = reg.create();
+        std::vector<entt::entity> nodeEntities = instantiateNodes(reg, model, sceneRoot);
+        roj::Transform::attach(reg, sceneRoot, root.entity());
+        if (model.animations.empty() && model.joints.empty())
+            return; 
+
+        std::vector<RigJoint> joints;
+        joints.reserve(model.joints.size());
+        for (const ModelJoint& joint : model.joints)
+            joints.push_back({ joint.node, joint.inverseBindMatrix });
+
+        reg.emplace<Rig>(sceneRoot, makeRig(reg, std::move(nodeEntities), model.nodes.parents, model.nodes.names, std::move(joints)));
+    }
+
+
+} // namespace roj

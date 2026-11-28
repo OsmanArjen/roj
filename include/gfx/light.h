@@ -19,9 +19,9 @@ namespace roj {
 
     struct GfxPointLight {
         glm::vec3 color{ 1.0f };
-        float intensity = 100.0f;          // candela
+        float intensity = 1.0f;          // candela
         float range = 10.0f;               // influence radius: lighting reaches exactly zero here
-        bool  castShadows = false;         // 6 depth renders: opt in per light
+        bool  castShadows = true;         // 6 depth renders: opt in per light
         float shadowNormalBias = 1.5f;
         float shadowDepthBias = 1.5f;
     };

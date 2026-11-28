@@ -20,9 +20,23 @@ namespace roj {
     //
     // Per frame, in this order:
     //   1. move the character (see thirdPersonMoveDirection / thirdPersonFacingYaw)
-    //   2. thirdPersonUpdate(&tps, &camera, characterPos, input, dt)
-    //   3. build view / projection from the camera as usual
+    //   2. set tc->aiming (the game decides when: key press, key held, ...)
+    //   3. thirdPersonUpdate(&tps, &camera, characterPos, input, dt)
+    //   4. build view / projection from the camera as usual
     // Updating the camera BEFORE the character moves makes it trail one frame.
+    //
+    // Aiming
+    // ------
+    // tc->aiming is only the *target*. The camera never jumps: it keeps a
+    // linear progress value that moves toward 0 or 1 over aimInTime /
+    // aimOutTime and runs it through smoothstep to get tc->aimWeight. Every
+    // aim-dependent quantity (distance, shoulder, pivot height, look speed,
+    // follow tightness, FOV) is a plain blend by that one weight, so
+    //   - the transition eases in and out,
+    //   - flipping `aiming` mid-transition reverses from wherever it is,
+    //   - gameplay code can use aimWeight for crosshair alpha, move speed, etc.
+    // The FOV is blended too: thirdPersonUpdate writes camera->fovY, so
+    // cameraProjMatrix() picks it up with no extra wiring.
 
     // Optional world query so the camera doesn't sit inside walls. Cast a ray
     // from `from` (the pivot) toward `to` (the wanted camera position) and
@@ -33,11 +47,21 @@ namespace roj {
     struct ThirdPersonController {
         // --- framing -------------------------------------------------------
         float pivotHeight = 1.6f;   // pivot above the target's origin (assumes origin at the feet)
-        float shoulderOffset = 0.0f;   // > 0 puts the character on the left of the screen (over-the-right-shoulder)
+        float shoulderOffset = 0.5f;   // > 0 puts the character on the left of the screen (over-the-right-shoulder)
         float distance = 4.0f;   // desired distance behind the pivot
         float minDistance = 1.0f;
         float maxDistance = 10.0f;
         float zoomStep = 1.15f;  // distance multiplier per wheel notch
+
+        // --- aim framing (fully blended in when aimWeight == 1) -------------
+        float aimDistance = 2.2f;         // never farther than the normal distance
+        float aimShoulderOffset = 0.75f; // keep the same sign as shoulderOffset, or the camera swaps shoulders
+        float aimPivotHeight = 1.65f;
+        float aimLookScale = 0.6f;        // look-speed multiplier while aiming (finer control)
+        float aimFovScale = 0.85f;        // camera->fovY multiplier while aiming (1 = leave the FOV alone)
+        float aimFollowSharpness = 25.0f; // pivot follows the character tighter, so the crosshair doesn't drift
+        float aimInTime = 0.22f;          // seconds to go from hip to aim
+        float aimOutTime = 0.30f;         // seconds to go back
 
         // --- look ----------------------------------------------------------
         float lookSpeed = 0.12f;  // degrees per pixel of mouse travel
@@ -55,10 +79,18 @@ namespace roj {
         void* probeUser = nullptr;
         float probeMargin = 0.25f;  // stay this far in front of a hit
 
+        // --- input (written by the game) -----------------------------------
+        bool aiming = false;      // the target state; the camera eases toward it
+
         // --- state (written by thirdPersonUpdate) --------------------------
         glm::vec3 smoothPivot{ 0.0f };
-        float zoomDistance = 4.0f;
-        float limitDistance = 4.0f;
+        glm::vec3 pivot{ 0.0f };     // world-space pivot used for this frame's camera
+        float zoomDistance = 4.0f;   // wheel zoom, smoothed
+        float baseFovY = 60.0f;      // hip FOV (degrees); picked up from the camera, see thirdPersonUpdate
+        float appliedFovY = 0.0f;    // the fovY this controller last wrote to the camera
+        float limitRatio = 1.0f;     // fraction of the framed distance the world allows (1 = clear)
+        float aimProgress = 0.0f;    // 0..1, linear in time
+        float aimWeight = 0.0f;      // 0..1, eased; use this for everything aim-related
         bool snapped = false;
     };
 
@@ -66,13 +98,22 @@ namespace roj {
     // scene change). thirdPersonUpdate calls this itself on the first frame.
     inline void thirdPersonSnap(ThirdPersonController* tc, const glm::vec3& targetPos) {
         tc->smoothPivot = targetPos;
-        tc->zoomDistance = tc->limitDistance = glm::clamp(tc->distance, tc->minDistance, tc->maxDistance);
+        tc->zoomDistance = glm::clamp(tc->distance, tc->minDistance, tc->maxDistance);
+        tc->limitRatio = 1.0f;
+        tc->aimProgress = tc->aiming ? 1.0f : 0.0f;
+        tc->aimWeight = tc->aimProgress;
         tc->snapped = true;
     }
 
     // Frame-rate independent exponential smoothing factor.
     inline float cameraDampFactor(float sharpness, float dt) {
         return sharpness > 0.0f ? 1.0f - std::exp(-sharpness * dt) : 1.0f;
+    }
+
+    // Ease-in/ease-out curve on [0, 1].
+    inline float cameraSmoothStep(float t) {
+        t = glm::clamp(t, 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
     }
 
     // Yaw-only basis: movement stays on the ground plane however far the
@@ -91,25 +132,55 @@ namespace roj {
         if (!tc->snapped)
             thirdPersonSnap(tc, targetPos);
 
+        // Aim blend. Progress is linear in time, the weight is its eased value.
+        {
+            const float time = tc->aiming ? tc->aimInTime : tc->aimOutTime;
+            const float step = time > 1e-4f ? dt / time : 1.0f;
+            tc->aimProgress = glm::clamp(tc->aimProgress + (tc->aiming ? step : -step), 0.0f, 1.0f);
+            tc->aimWeight = cameraSmoothStep(tc->aimProgress);
+        }
+        const float aw = tc->aimWeight;
+
+        // FOV: the controller owns camera->fovY while it runs. If anything else changed it since we
+        // last wrote it (a settings menu, say), that value becomes the new hip FOV.
+        if (cam->fovY != tc->appliedFovY)
+            tc->baseFovY = cam->fovY;
+        cam->fovY = glm::mix(tc->baseFovY, tc->baseFovY * tc->aimFovScale, aw);
+        tc->appliedFovY = cam->fovY;
+
         // Look and zoom only while the mouse is captured; following the
         // character always continues.
         if (in.mouseCaptured) {
-            cameraRotate(cam, in.lookDelta.x * tc->lookSpeed, -in.lookDelta.y * tc->lookSpeed);
-            if (in.wheel != 0.0f)
+            const float look = tc->lookSpeed * glm::mix(1.0f, tc->aimLookScale, aw);
+            cameraRotate(cam, in.lookDelta.x * look, -in.lookDelta.y * look);
+            // The wheel is ignored while aiming: the aim distance is fixed, so
+            // changing the hip distance would have no visible effect.
+            if (in.wheel != 0.0f && !tc->aiming)
                 tc->distance = glm::clamp(tc->distance * std::pow(tc->zoomStep, -in.wheel),
                     tc->minDistance, tc->maxDistance);
         }
         cam->pitch = glm::clamp(cam->pitch, tc->minPitch, tc->maxPitch);
 
-        tc->smoothPivot += (targetPos - tc->smoothPivot) * cameraDampFactor(tc->followSharpness, dt);
-        const glm::vec3 pivot = tc->smoothPivot + glm::vec3(0.0f, tc->pivotHeight, 0.0f);
+        const float follow = tc->followSharpness > 0.0f
+            ? glm::mix(tc->followSharpness, std::max(tc->aimFollowSharpness, tc->followSharpness), aw)
+            : 0.0f;
+        tc->smoothPivot += (targetPos - tc->smoothPivot) * cameraDampFactor(follow, dt);
+        tc->zoomDistance += (tc->distance - tc->zoomDistance) * cameraDampFactor(tc->zoomSharpness, dt);
+
+        // Framing for this frame: hip framing blended toward aim framing.
+        const float height = glm::mix(tc->pivotHeight, tc->aimPivotHeight, aw);
+        const float shoulder = glm::mix(tc->shoulderOffset, tc->aimShoulderOffset, aw);
+        const float framed = glm::mix(tc->zoomDistance, std::min(tc->aimDistance, tc->zoomDistance), aw);
+
+        const glm::vec3 pivot = tc->smoothPivot + glm::vec3(0.0f, height, 0.0f);
+        tc->pivot = pivot;
 
         const glm::quat rot = cameraRotation(cam);
         const glm::vec3 fwd = rot * glm::vec3(0.0f, 0.0f, 1.0f);
         const glm::vec3 right = rot * glm::vec3(1.0f, 0.0f, 0.0f);
 
         // How far back the camera may go this frame, from the world's point of view.
-        float allowed = tc->distance;
+        float allowed = framed;
 
         // Ground: back off along the line through the pivot instead of
         // clamping the height, so the character stays centred in view.
@@ -120,25 +191,43 @@ namespace roj {
 
         // Walls: ask the world.
         if (tc->probe) {
-            const glm::vec3 wanted = pivot + right * tc->shoulderOffset - fwd * tc->distance;
+            const glm::vec3 wanted = pivot + right * shoulder - fwd * framed;
             const float len = glm::length(wanted - pivot);
             const float hit = tc->probe(tc->probeUser, pivot, wanted);
             if (len > 1e-4f && hit < len)
-                allowed = std::min(allowed, tc->distance * std::max(hit - tc->probeMargin, 0.0f) / len);
+                allowed = std::min(allowed, framed * std::max(hit - tc->probeMargin, 0.0f) / len);
         }
 
         // Pull in instantly (never show the inside of a wall), ease back out.
-        if (allowed < tc->limitDistance)
-            tc->limitDistance = allowed;
+        // Tracked as a ratio of the framed distance, so the aim transition
+        // scales the obstruction along with it instead of fighting it.
+        const float allowedRatio = framed > 1e-4f ? glm::clamp(allowed / framed, 0.0f, 1.0f) : 1.0f;
+        if (allowedRatio < tc->limitRatio)
+            tc->limitRatio = allowedRatio;
         else
-            tc->limitDistance += (allowed - tc->limitDistance) * cameraDampFactor(tc->recoverSharpness, dt);
+            tc->limitRatio += (allowedRatio - tc->limitRatio) * cameraDampFactor(tc->recoverSharpness, dt);
 
-        tc->zoomDistance += (tc->distance - tc->zoomDistance) * cameraDampFactor(tc->zoomSharpness, dt);
+        cam->position = pivot + right * (shoulder * tc->limitRatio) - fwd * (framed * tc->limitRatio);
+    }
 
-        const float effective = std::min(tc->zoomDistance, tc->limitDistance);
-        const float pull = tc->zoomDistance > 1e-4f ? glm::clamp(effective / tc->zoomDistance, 0.0f, 1.0f) : 1.0f;
+    // The world point under the crosshair (screen centre): where a shot from
+    // the camera would land, or `range` metres ahead when nothing is hit. Aim
+    // the weapon at this, not along the camera's forward vector: the shoulder
+    // offset puts the gun beside the camera, so a parallel aim misses by that
+    // offset at any distance.
+    //
+    // The ray starts level with the character, so walls behind the character
+    // (between the camera and the pivot) never count as the target.
+    // Call after thirdPersonUpdate.
+    inline glm::vec3 thirdPersonAimPoint(const ThirdPersonController* tc, const Camera* cam, float range = 100.0f) {
+        const glm::vec3 fwd = cameraRotation(cam) * glm::vec3(0.0f, 0.0f, 1.0f);
+        const float ahead = std::max(glm::dot(tc->pivot - cam->position, fwd), 0.0f);
+        const glm::vec3 start = cam->position + fwd * ahead;
 
-        cam->position = pivot + right * (tc->shoulderOffset * pull) - fwd * effective;
+        float dist = range;
+        if (tc->probe)
+            dist = glm::clamp(tc->probe(tc->probeUser, start, start + fwd * range), 0.0f, range);
+        return start + fwd * dist;
     }
 
     // Camera-relative ground-plane move direction from the standard move

@@ -5,12 +5,13 @@
 #include <bimg/decode.h>
 #include <bx/allocator.h>
 #include <entity/transform.h>
-#include <entity/animation.h>
+#include <animation/animation.h>
 
 #include <assimp/Importer.hpp>
 #include <assimp/scene.h>
 #include <assimp/postprocess.h>
 #include <entt/container/dense_map.hpp>
+#include <entt/container/dense_set.hpp>
 #include <entt/core/hashed_string.hpp>
 #include <entt/entity/handle.hpp>
 #include <entt/entity/registry.hpp>
@@ -33,8 +34,11 @@
 namespace {
 
     // Maps an assimp node to its position in ModelAsset::nodes (pre-order).
-    using NodeIndexMap = entt::dense_map<const aiNode*, entt::id_type>;
-
+    using ainode_map_t = entt::dense_map<const aiNode*, entt::id_type>;
+    struct NodeIndexMap {
+        ainode_map_t scene;
+		std::vector<roj::RigJoint> joints; // joint index -> node index in ModelAsset::nodes
+    };
     constexpr unsigned int kImportFlags =
         aiProcess_Triangulate |
         aiProcess_GenSmoothNormals |       // only generates normals for meshes that lack them
@@ -75,8 +79,8 @@ namespace {
         const NodeIndexMap& nodeIndices, double secondsPerTick) {
         // Unlike bones, channels carry only a node *name*, so look the node up by name.
         const aiNode* target = root.FindNode(ainode.mNodeName);
-        const auto entry = target ? nodeIndices.find(target) : nodeIndices.end();
-        if (entry == nodeIndices.end())
+        const auto entry = target ? nodeIndices.scene.find(target) : nodeIndices.scene.end();
+        if (entry == nodeIndices.scene.end())
             return std::nullopt;
 
         roj::AnimationChannel channel;
@@ -214,7 +218,7 @@ namespace {
         nodes.skinned[row] = aimesh.HasBones();
     }
 
-    void convertNode(roj::ModelAsset& model, const aiScene& scene, const aiNode& ainode, entt::id_type parent, NodeIndexMap& indices) {
+    void convertNode(roj::ModelAsset& model, const aiScene& scene, const aiNode& ainode, entt::id_type parent, ainode_map_t& indices) {
         roj::NodeTable& nodes = model.nodes;
 
         const uint32_t row = addNode(nodes, ainode.mName.C_Str(), parent, toMat4(ainode.mTransformation));
@@ -233,17 +237,15 @@ namespace {
         nodes.subtrees[row] = static_cast<uint32_t>(nodes.names.size()) - row;
     }
 
-    NodeIndexMap convertNodeTree(roj::ModelAsset& model, const aiScene& scene) {
-        NodeIndexMap indices;
+    ainode_map_t convertNodeTree(roj::ModelAsset& model, const aiScene& scene) {
+        ainode_map_t indices;
         convertNode(model, scene, *scene.mRootNode, entt::null, indices);
         return indices;
     }
 
-    uint32_t findOrAddJoint(roj::ModelAsset& model, entt::id_type nodeIdx, const aiMatrix4x4& offsetMatrix) {
-        auto& joints = model.joints;
-
+    uint32_t findOrAddJoint(roj::ModelAsset& model, std::vector<roj::RigJoint>& joints, entt::id_type nodeIdx, const aiMatrix4x4& offsetMatrix) {
         const auto existing = std::find_if(joints.begin(), joints.end(),
-            [&](const roj::ModelJoint& joint) { return joint.node == nodeIdx; });
+            [&](const roj::RigJoint& joint) { return joint.node == nodeIdx; });
         if (existing != joints.end())
             return static_cast<uint32_t>(existing - joints.begin());
 
@@ -251,18 +253,19 @@ namespace {
         return static_cast<uint32_t>(joints.size() - 1);
     }
 
-    std::vector<uint32_t> mapBonesToJoints(roj::ModelAsset& model, const aiMesh& aimesh, const NodeIndexMap& nodeIndices) {
+    std::vector<uint32_t> mapBonesToJoints(roj::ModelAsset& model, const aiMesh& aimesh, NodeIndexMap& nodeIndices) {
         std::vector<uint32_t> boneToJoint(aimesh.mNumBones, kInvalidJoint);
 
         for (uint32_t b = 0; b < aimesh.mNumBones; b++) {
             const aiBone& bone = *aimesh.mBones[b];
-            const auto entry = bone.mNode ? nodeIndices.find(bone.mNode) : nodeIndices.end();
+            const auto entry = bone.mNode ? nodeIndices.scene.find(bone.mNode) : nodeIndices.scene.end();
 
-            if (entry == nodeIndices.end()) {
+            if (entry == nodeIndices.scene.end()) {
                 model.log += "Bone has no node: " + std::string(bone.mName.C_Str()) + "\n";
                 continue;
             }
-            boneToJoint[b] = findOrAddJoint(model, entry->second, bone.mOffsetMatrix);
+            boneToJoint[b] = findOrAddJoint(model, nodeIndices.joints, entry->second, bone.mOffsetMatrix);
+            model.armatures.emplace_back(nodeIndices.scene[bone.mArmature]);
         }
         return boneToJoint;
     }
@@ -275,6 +278,7 @@ namespace {
                 continue;
 
             const aiBone& bone = *aimesh.mBones[b];
+			
             for (uint32_t w = 0; w < bone.mNumWeights; w++) {
                 const aiVertexWeight& weight = bone.mWeights[w];
                 skin[weight.mVertexId].addInfluence(boneToJoint[b], weight.mWeight);
@@ -305,7 +309,7 @@ namespace {
         return meshData;
     }
 
-    void loadMeshes(roj::ModelAsset& model, const aiScene& scene, const NodeIndexMap& nodeIndices) {
+    void loadMeshes(roj::ModelAsset& model, const aiScene& scene, NodeIndexMap& nodeIndices) {
         for (uint32_t i = 0; i < scene.mNumMeshes; i++) {
             const aiMesh& aimesh = *scene.mMeshes[i];
 
@@ -345,6 +349,47 @@ namespace {
         }
     }
 
+    void extractRig(roj::ModelAsset& model, std::vector<roj::RigJoint>& modelJoints) {
+        using model_target_id = entt::id_type;
+        using rig_target_id = entt::id_type;
+        if (model.armatures.empty() || modelJoints.empty()) return;
+
+        const model_target_id armature = model.armatures.back();
+
+        std::vector<model_target_id> targets{ armature };
+        for (const roj::AnimationClip& clip : model.animations)
+            for (const roj::AnimationChannel& channel : clip.channels)
+                targets.push_back(channel.node);
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+
+        entt::dense_map<model_target_id, rig_target_id> modelToRig;
+        for (rig_target_id i = 0; i < targets.size(); ++i)
+            modelToRig[targets[i]] = i;
+
+        const auto rigParentOf = [&](model_target_id node) -> rig_target_id {
+            model_target_id parent = model.nodes.parents[node];
+            while (parent != entt::null && parent != armature && !modelToRig.contains(parent))
+                parent = model.nodes.parents[parent];
+            return parent == entt::null ? entt::null : modelToRig.at(parent);
+            };
+
+        model.rig.nodes.reserve(targets.size());
+        for (rig_target_id i = 0; i < targets.size(); ++i) {
+            model.rig.nodes.emplace();
+            model.rig.nodes[i] = std::make_tuple(roj::ModelRig::RigNode{ targets[i], rigParentOf(targets[i]) },
+                model.nodes.names[targets[i]]);
+        }
+
+        model.rig.joints.reserve(modelJoints.size());
+        for (const roj::RigJoint& joint : modelJoints)
+            if (const auto it = modelToRig.find(joint.node); it != modelToRig.end())
+                model.rig.joints.push_back({ it->second, joint.inverseBind });
+
+        for (roj::AnimationClip& clip : model.animations)
+            for (roj::AnimationChannel& channel : clip.channels)
+                channel.node = modelToRig.at(channel.node);
+    }
 } 
 
 namespace roj {
@@ -366,10 +411,12 @@ namespace roj {
 
         model.meshes.resize(scene->mNumMeshes);
         model.materials.reserve(scene->mNumMaterials);
-        const NodeIndexMap nodeIndices = convertNodeTree(model, *scene);
+		NodeIndexMap nodeIndices;
+		nodeIndices.scene = convertNodeTree(model, *scene);
 
         loadMeshes(model, *scene, nodeIndices);
         loadAnimations(model, *scene, nodeIndices);
+		extractRig(model, nodeIndices.joints);
         importEmbeddedTextures(model, *scene);
         importMaterials(model, *scene);
         if (in.postprocess) in.postprocess(model);

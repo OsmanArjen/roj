@@ -5,9 +5,10 @@
 #include <gfx/resource.h>
 
 #include <entity/transform.h>
-#include <entity/animation.h>
+#include <animation/animation.h>
 
 #include <entt/container/dense_map.hpp>
+#include <entt/container/dense_set.hpp>
 #include <entt/core/hashed_string.hpp>
 #include <entt/entity/handle.hpp>
 #include <entt/entity/registry.hpp>
@@ -18,7 +19,7 @@
 #include <glm/gtx/matrix_decompose.hpp>
 
 #include <algorithm>
-
+#include <iostream>
 namespace {
     using texture_res_t = std::shared_ptr<bimg::ImageContainer>;
     roj::GfxPbrMaterial convertMaterial(entt::registry& reg, roj::ModelAsset& model, std::shared_ptr<aiMaterial> aimat) {
@@ -133,7 +134,7 @@ namespace {
             if (nodes.meshes[row] != entt::null) {
                 reg.emplace<roj::GfxMeshInstance>(entity, model.meshes[nodes.meshes[row]]);
                 if (nodes.skinned[row])
-                    reg.emplace<roj::SkinPalette>(entity, roj::SkinPalette{ rootEntity, std::vector<glm::mat4>(model.joints.size(), glm::mat4(1.0f)) });
+                    reg.emplace<roj::SkinPalette>(entity, roj::SkinPalette{ rootEntity, std::vector<glm::mat4>(model.rig.joints.size(), glm::mat4(1.0f)) });
                 if (nodes.materials[row] != entt::null)
                     reg.emplace<roj::GfxPbrMaterial>(entity, model.materials[nodes.materials[row]]);
             }
@@ -152,7 +153,7 @@ namespace roj {
         scene.assetPath = (asset.assetPath.empty() ? asset.modelPath : asset.assetPath);
         scene.log = asset.log;
         scene.nodes = std::move(asset.nodes);
-        scene.joints = std::move(asset.joints);
+        scene.rig = std::move(asset.rig);
         scene.meshes.resize(asset.meshes.size());
         scene.materials.resize(asset.materials.size());
         scene.animations.resize(asset.animations.size());
@@ -161,7 +162,7 @@ namespace roj {
         loadAnimations(scene, reg, asset);
         loadEmbeddeds(scene, reg, asset);
         loadMaterials(scene, reg, asset);
-        reg.emplace<ModelScene>(asset_e, scene);
+        reg.emplace<ModelScene>(asset_e, std::move(scene));
     }
 
     void instantiateModel(entt::handle root, const ModelScene& model) {
@@ -171,15 +172,18 @@ namespace roj {
         entt::entity sceneRoot = reg.create();
         std::vector<entt::entity> nodeEntities = instantiateNodes(reg, model, sceneRoot);
         roj::Transform::attach(reg, sceneRoot, root.entity());
-        if (model.animations.empty() && model.joints.empty())
+        if (model.animations.empty() && model.rig.joints.empty())
             return; 
 
-        std::vector<RigJoint> joints;
-        joints.reserve(model.joints.size());
-        for (const ModelJoint& joint : model.joints)
-            joints.push_back({ joint.node, joint.inverseBindMatrix });
-
-        reg.emplace<Rig>(sceneRoot, makeRig(reg, std::move(nodeEntities), model.nodes.parents, model.nodes.names, std::move(joints)));
+        std::vector<entt::entity> rigEntities;
+        std::vector<std::string> rigNames;
+		std::vector<entt::id_type> rigParents;
+        for (const auto& [node, name] : model.rig.nodes) {
+            rigEntities.push_back(nodeEntities[node.sceneNode]);
+            rigNames.push_back(name);
+			rigParents.push_back(node.parentIdx);
+        }
+        reg.emplace<Rig>(sceneRoot, makeRig(reg, rigEntities, rigParents, rigNames, model.rig.joints));
     }
 
 

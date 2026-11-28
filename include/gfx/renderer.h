@@ -72,18 +72,20 @@ namespace roj {
         float    shadowCasterRange = 100.0f; // how far towards the sun casters are still captured
         float    cascadeLambda = 0.75f;      // 0 = uniform splits, 1 = logarithmic
 
+        // GTAO. Radius is in world units; intensity is the exponent on the visibility (1 = as computed, 2+ = punchier);
+        // bias is how far above the tangent plane (world units) a surface must rise before it counts as an occluder.
         bool  ssao = true;
-        float ssaoRadius = 0.5f, ssaoIntensity = 1.0f, ssaoBias = 0.025f;
+        float ssaoRadius = 0.5f, ssaoIntensity = 1.5f, ssaoBias = 0.025f;
 
         bool  bloom = true;
-        float bloomThreshold = 1.0f, bloomKnee = 0.5f, bloomIntensity = 0.04f, bloomRadius = 1.0f;
+        float bloomThreshold = 1.0f, bloomKnee = 0.5f, bloomIntensity = 0.35f, bloomRadius = 0.003f;
 
         bool  autoExposure = true;
         float exposure = 1.0f;               // used when autoExposure is off
         float exposureCompensation = 0.0f;   // stops
         float adaptSpeed = 1.5f;
 
-        int   tonemapper = 0;                // 0 ACES, 1 Khronos PBR Neutral
+        int   tonemapper = 1;                // 0 ACES, 1 Khronos PBR Neutral
         float contrast = 1.0f, saturation = 1.0f, vignette = 0.0f;
         bool  fxaa = true;
 

@@ -5,20 +5,21 @@
 #include "entt/entity/fwd.hpp"
 #include "entt/entity/entity.hpp"
 
-namespace roj {  
+namespace roj {
 	struct Transform {
 		struct Node;
 		struct ChangeFlag {};
 		struct GlobalMatrix : glm::mat4 {};
-		glm::vec3 position;
-		glm::quat rotation;
-		glm::vec3 scale;
+		glm::vec3 position = glm::vec3(0.0f);
+		glm::quat rotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+		glm::vec3 scale = glm::vec3(1.0f);
 
 		operator glm::mat4() const;
 		static void on_construct(entt::registry& reg, entt::entity entity);
 		static void on_update(entt::registry& reg, entt::entity entity);
 		static void propagate(entt::registry& reg);
 		static void attach(entt::registry& reg, entt::entity child, entt::entity parent);
+		static bool insert(entt::registry& reg, entt::entity node, entt::entity child, entt::entity parent);
 	};
 
 	struct Transform::Node {
@@ -35,6 +36,6 @@ namespace roj {
 		static void on_construct(entt::registry& reg, entt::entity entity);
 	};
 
-	
+
 
 }

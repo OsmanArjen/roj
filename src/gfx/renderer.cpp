@@ -248,7 +248,41 @@ namespace roj {
             const glm::vec4 p(caps->originBottomLeft ? -1.0f : 1.0f, caps->homogeneousDepth ? 1.0f : 0.0f, flag, 0.0f);
             bgfx::setUniform(r.u_postParams, glm::value_ptr(p));
         }
+        // ---------------------------------------------------------------- SSAO
+// One separable blur pass. The two directions share every binding except the source, target and axis.
+        void ssaoBlur(const GfxContext& r, uint16_t view, const char* name, bgfx::FrameBufferHandle dst,
+            bgfx::TextureHandle src, const glm::vec4& texelDir) {
+            const GfxTargets& t = r.targets;
+            setupView(view, name, dst, 0, 0, t.size.x, t.size.y);
+            setCamera(r, view);
+            bgfx::setTexture(0, r.s_input, src, kClamp);
+            bgfx::setTexture(1, r.s_input1, t.depth, kClampPoint);
+            bgfx::setUniform(r.u_blurDir, glm::value_ptr(texelDir));
+            setPost(r);
+            fullscreen(r, view, r.ssaoBlur, BGFX_STATE_WRITE_RGB);
+        }
 
+        // GTAO off the prepass depth into t.ao, then ao -> aoBlur (horizontal) -> ao (vertical).
+        void drawSsao(const GfxContext& r) {
+            const GfxTargets& t = r.targets;
+            const GfxSettings& s = r.settings;
+            const uint16_t idAo = viewId(r, kGfxViewSsao), idH = viewId(r, kGfxViewSsaoBlurH), idV = viewId(r, kGfxViewSsaoBlurV);
+
+            // Pixels spanned by one world unit at distance 1; the shader divides by the pixel's view depth.
+            const float pixelsPerUnit = 0.5f * float(t.size.y) * glm::abs(r.forwardView.projection[1][1]);
+            const glm::vec4 params(s.ssaoRadius, s.ssaoIntensity, s.ssaoBias, pixelsPerUnit);
+
+            setupView(idAo, "ssao", t.aoFb, 0, 0, t.size.x, t.size.y);
+            setCamera(r, idAo);
+            bgfx::setTexture(0, r.s_input, t.depth, kClampPoint);
+            bgfx::setUniform(r.u_ssaoParams, glm::value_ptr(params));
+            setPost(r);
+            fullscreen(r, idAo, r.ssao, BGFX_STATE_WRITE_RGB);
+
+            const glm::vec2 texel = 1.0f / glm::vec2(t.size);
+            ssaoBlur(r, idH, "ssao blur h", t.aoBlurFb, t.ao, glm::vec4(texel.x, 0.0f, 0.0f, 0.0f));
+            ssaoBlur(r, idV, "ssao blur v", t.aoFb, t.aoBlur, glm::vec4(0.0f, texel.y, 0.0f, 0.0f));
+        }
         // ---------------------------------------------------------------- render targets
         void destroyTargets(GfxTargets& t) {
             for (uint32_t i = 0; i < kGfxBloomLevels; ++i) { release(t.bloomFb[i]); release(t.bloom[i]); }
@@ -362,7 +396,7 @@ namespace roj {
         r.fallbackAlbedo = gfxCreateSolidTexture(255, 255, 255, 255);
         r.fallbackNormal = gfxCreateSolidTexture(128, 128, 255, 255);
         r.fallbackMetalRough = gfxCreateSolidTexture(255, 255, 0, 255);
-        r.fallbackEmissive = gfxCreateSolidTexture(0, 0, 0, 255);
+        r.fallbackEmissive = gfxCreateSolidTexture(255, 255, 255, 255);
         r.fallbackOcclusion = gfxCreateSolidTexture(255, 255, 255, 255);
 
         // ---- light data textures (rewritten every frame; point-sampled, fetched with texelFetch)
@@ -444,34 +478,8 @@ namespace roj {
         bgfx::touch(idDepth);
         drawDepth(r, registry, opaque, nullptr, idDepth);
 
-        // 3. SSAO, then a separable depth-aware blur
-        if (s.ssao) {
-            const uint16_t a = viewId(r, kGfxViewSsao), bH = viewId(r, kGfxViewSsaoBlurH), bV = viewId(r, kGfxViewSsaoBlurV);
-            const glm::vec4 sp(s.ssaoRadius, s.ssaoIntensity, s.ssaoBias, 0.5f * float(H) * v.projection[1][1]);
-            setupView(a, "ssao", t.aoFb, 0, 0, W, H);
-            setCamera(r, a);
-            bgfx::setTexture(0, r.s_input, t.depth, kClampPoint);
-            bgfx::setUniform(r.u_ssaoParams, glm::value_ptr(sp));
-            setPost(r);
-            fullscreen(r, a, r.ssao, BGFX_STATE_WRITE_RGB);
-
-            setupView(bH, "ssao blur h", t.aoBlurFb, 0, 0, W, H);
-            setCamera(r, bH);
-            bgfx::setTexture(0, r.s_input, t.ao, kClamp);
-            bgfx::setTexture(1, r.s_input1, t.depth, kClampPoint);
-            const glm::vec4 dh(1.0f / float(W), 0.0f, 0.0f, 0.0f), dv(0.0f, 1.0f / float(H), 0.0f, 0.0f);
-            bgfx::setUniform(r.u_blurDir, glm::value_ptr(dh));
-            setPost(r);
-            fullscreen(r, bH, r.ssaoBlur, BGFX_STATE_WRITE_RGB);
-
-            setupView(bV, "ssao blur v", t.aoFb, 0, 0, W, H);
-            setCamera(r, bV);
-            bgfx::setTexture(0, r.s_input, t.aoBlur, kClamp);
-            bgfx::setTexture(1, r.s_input1, t.depth, kClampPoint);
-            bgfx::setUniform(r.u_blurDir, glm::value_ptr(dv));
-            setPost(r);
-            fullscreen(r, bV, r.ssaoBlur, BGFX_STATE_WRITE_RGB);
-        }
+        // 3. SSAO (GTAO + separable plane-aware blur)
+        if (s.ssao) drawSsao(r);
 
         // 4. Opaque + masked forward: depth is already final, so EQUAL shades each pixel exactly once
         const uint16_t idOpaque = viewId(r, kGfxViewOpaque);

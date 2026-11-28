@@ -42,21 +42,31 @@ namespace {
     }
 
     // Brings `time` back into [0, duration]. Looping wraps; otherwise it clamps and stops playback.
-    float wrapTime(float time, float duration, bool loop, bool& playing) {
-        if (duration <= 0.0f)
+    float wrapTime(float time, float duration, bool loop, bool& playing)
+    {
+        // Zero, negative, or NaN duration: nothing sensible to play.
+        if (!(duration > 0.0f)) {
+            playing = false;
             return 0.0f;
+        }
+
         if (loop) {
             time = std::fmod(time, duration);
-            return time < 0.0f ? time + duration : time;
+            if (time < 0.0f)
+                time += duration;
+            // Guard: a tiny negative value + duration can round up to exactly `duration`.
+            if (time >= duration)
+                time = 0.0f;
+            return time;               // playing is left untouched
         }
-        if (time < 0.0f || time > duration)
+
+        // Non-looping: stop when we hit either end.
+        if (time < 0.0f || time >= duration)
             playing = false;
+
         return std::clamp(time, 0.0f, duration);
     }
 
-
-    // What the active animations have contributed to one node so far. Each property keeps its own total weight,
-    // because a clip may animate a node's rotation but not its position.
     struct PoseAccum {
         glm::vec3 position{ 0.0f };
         glm::quat rotation{ 0.0f, 0.0f, 0.0f, 0.0f };   // sum of weighted, sign-aligned quaternions; normalised at the end
@@ -67,16 +77,12 @@ namespace {
     };
 
     void accumulateRotation(PoseAccum& acc, glm::quat rotation, float weight) {
-        // q and -q are the same rotation. Take the sign on the side of what has been summed so far,
-        // otherwise two nearly equal rotations could cancel out instead of reinforcing each other.
         if (glm::dot(rotation, acc.rotation) < 0.0f)
             rotation = -rotation;
         acc.rotation += rotation * weight;
         acc.rotationWeight += weight;
     }
 
-    // Adds one channel's value at `time`. Properties the channel has no keys for contribute nothing.
-    // Rotation is left out for mesh-space animations: it depends on the parent, so it is added later.
     void accumulate(PoseAccum& acc, const roj::AnimationChannel& channel, float time, float weight, bool withRotation) {
         if (!channel.position.times.empty()) {
             acc.position += sampleValue(channel.position, time) * weight;
@@ -90,12 +96,10 @@ namespace {
         }
     }
 
-    // What accumulateMeshSpaceRotation keeps for an animation whose rotations are blended in mesh space.
     struct MeshSpaceInput {
         const roj::ActiveAnimation* anim;
         std::vector<const roj::AnimationChannel*> channel;  // per node: the clip's channel, or null
-        std::vector<glm::quat> clipMeshRotation;                         // per node: the orientation this clip alone gives it,
-        // relative to the rig's top-level node
+        std::vector<glm::quat> clipMeshRotation;            // per node: the orientation this clip alone gives it,
     };
 
     bool hasRotationTrack(const MeshSpaceInput& input, size_t node) {
@@ -103,7 +107,7 @@ namespace {
         return channel && !channel->rotation.times.empty();
     }
 
-    // How much of `node` the animation's mask lets through.
+
     float maskWeight(const roj::ActiveAnimation& anim, size_t node) {
         if (anim.boneWeights.empty())
             return 1.0f;
@@ -155,9 +159,9 @@ namespace {
         return pose;
     }
 
-    void accumulateLocal(const entt::registry& reg, const std::vector<roj::ActiveAnimation>& animations, std::vector<PoseAccum>& accum) {
-        for (const roj::ActiveAnimation& anim : animations) {
-            const roj::AnimationClip* clip = clipOf(reg, anim.clip);
+    void accumulateLocal(const entt::registry& reg, const entt::dense_map<entt::entity, roj::ActiveAnimation>& animations, std::vector<PoseAccum>& accum) {
+        for (const auto& [entity, anim] : animations) {
+            const roj::AnimationClip* clip = clipOf(reg, entity);
             if (!clip || !(anim.weight > 0.0f))
                 continue;
             for (const roj::AnimationChannel& channel : clip->channels) {
@@ -170,12 +174,12 @@ namespace {
         }
     }
 
-    void accumulateMeshSpaceRotation(const entt::registry& reg, const roj::Rig& rig, const std::vector<roj::ActiveAnimation>& animations,
+    void accumulateMeshSpaceRotation(const entt::registry& reg, const roj::Rig& rig, const entt::dense_map<entt::entity, roj::ActiveAnimation>& animations,
         bool resetUndriven, std::vector<PoseAccum>& accum) {
         const size_t nodeCount = rig.nodes.size();
 
         std::vector<MeshSpaceInput> inputs;
-        for (const roj::ActiveAnimation& anim : animations) {
+        for (const auto& [_, anim] : animations) {
             const roj::AnimationClip* clip = clipOf(reg, anim.clip);
             if (!anim.meshSpaceRotation || !clip || !(anim.weight > 0.0f))
                 continue;
@@ -221,8 +225,6 @@ namespace {
         }
     }
 
-    // Writes the accumulated blend to the nodes. A node nothing drives is left as it is, or goes back to rest
-    // when `resetUndriven` is set.
     void writePose(entt::registry& reg, const roj::Rig& rig, const std::vector<PoseAccum>& accum, bool resetUndriven) {
         for (size_t i = 0; i < rig.nodes.size(); i++) {
             const PoseAccum& acc = accum[i];
@@ -234,13 +236,42 @@ namespace {
         }
     }
 
-    void applyBlend(entt::registry& reg, const roj::Rig& rig, const std::vector<roj::ActiveAnimation>& animations, bool resetUndriven) {
+    void applyBlend(entt::registry& reg, const roj::Rig& rig, const entt::dense_map<entt::entity, roj::ActiveAnimation>& animations, bool resetUndriven) {
         std::vector<PoseAccum> accum(rig.nodes.size());
         accumulateLocal(reg, animations, accum);
         accumulateMeshSpaceRotation(reg, rig, animations, resetUndriven, accum);
         writePose(reg, rig, accum, resetUndriven);
     }
 
+    void updateTransitions(entt::registry& reg, const roj::Rig&, roj::AnimationPlayer& player, float dt) {
+		auto& animations = player.animations;
+        for (auto&& [layer, transition] : player.transitions) {
+            float remainingWeight = 1.0f;
+
+            for (auto it = transition.fades.begin(); it != transition.fades.end();) {
+                
+				it->weight = std::max(0.0f, it->weight - it->rate * dt);
+                if (!animations.contains(it->clip)) {
+                    it = transition.fades.erase(it);
+                    continue;
+                }
+				roj::ActiveAnimation& anim = animations.at(it->clip);
+				anim.weight = it->weight;
+				remainingWeight -= it->weight;
+				if (it->weight <= 0.0f) {
+                    animations.erase(it->clip);
+					it = transition.fades.erase(it);
+				}
+				else {
+					++it;
+				}
+            }
+			if (transition.currentClip != entt::null && player.animations.contains(transition.currentClip)) {
+				roj::ActiveAnimation& anim = player.animations.at(transition.currentClip);
+                anim.weight = std::max(0.0f, remainingWeight);
+			}
+        }
+    }
     void restoreRestPose(entt::registry& reg, const roj::Rig& rig) { applyBlend(reg, rig, {}, true); }
 
     glm::mat4 globalMatrixOf(const entt::registry& reg, entt::entity entity) {
@@ -251,19 +282,6 @@ namespace {
     template <typename Registry>
     auto* playerOf(Registry& reg, entt::entity rigEntity) {
         return reg.valid(rigEntity) ? reg.template try_get<roj::AnimationPlayer>(rigEntity) : nullptr;
-    }
-
-    template <typename Player>
-    auto* activeOf(Player* player, entt::entity clip) {
-        using Result = decltype(player->animations.data());
-        if (!player)
-            return Result{ nullptr };
-        if (clip == entt::null)
-            return player->animations.empty() ? Result{ nullptr } : player->animations.data();
-        for (auto& anim : player->animations)
-            if (anim.clip == clip)
-                return &anim;
-        return Result{ nullptr };
     }
 
     bool isInSubtree(const entt::registry& reg, entt::entity entity, entt::entity root) {
@@ -326,22 +344,10 @@ namespace roj {
 
         restoreRestPose(reg, *rig);
         AnimationPlayer& player = reg.get_or_emplace<AnimationPlayer>(rigEntity);
+        player.transitions.clear();
         player.animations.clear();
-        player.animations.push_back(makeActive(clip, *data, desc));
+        player.animations.insert_or_assign(clip, makeActive(clip, *data, desc));
         return true;
-    }
-
-    void animationPlay(entt::registry& reg, entt::entity rigEntity, entt::entity clip, bool loop) {
-        AnimationPlayDesc desc;
-        desc.loop = loop;
-        // As before, speed is left as the previous clip had it.
-        if (const ActiveAnimation* previous = activeOf(playerOf(reg, rigEntity), entt::null))
-            desc.speed = previous->speed;
-        animationPlay(reg, rigEntity, clip, desc);
-    }
-
-    bool animationPlay(entt::registry& reg, entt::entity rigEntity, std::string_view clipName, const AnimationPlayDesc& desc) {
-        return animationPlay(reg, rigEntity, animationFindClip(reg, clipName), desc);
     }
 
     bool animationBlend(entt::registry& reg, entt::entity rigEntity, entt::entity clip, const AnimationPlayDesc& desc) {
@@ -353,55 +359,51 @@ namespace roj {
 
         AnimationPlayer& player = reg.get_or_emplace<AnimationPlayer>(rigEntity);
         ActiveAnimation started = makeActive(clip, *data, desc);
-        if (ActiveAnimation* existing = activeOf(&player, clip))
-            *existing = std::move(started);
-        else
-            player.animations.push_back(std::move(started));
+		player.animations.insert_or_assign(clip, std::move(started));
         return true;
     }
 
-    bool animationBlend(entt::registry& reg, entt::entity rigEntity, std::string_view clipName, const AnimationPlayDesc& desc) {
-        return animationBlend(reg, rigEntity, animationFindClip(reg, clipName), desc);
+    bool animationTransition(entt::registry& reg, entt::entity rigEntity, entt::entity newClip,
+        entt::id_type layer, const AnimationPlayDesc& desc) {
+        constexpr float duration = 0.2f;
+        if (!reg.valid(rigEntity) || !reg.all_of<Rig>(rigEntity)) return false;
+
+        AnimationPlayer& player = reg.get_or_emplace<AnimationPlayer>(rigEntity);
+        AnimationTransition& t = player.transitions[layer];
+
+        if (t.currentClip == newClip && player.animations.contains(newClip)) return true;
+
+        // The clip we're leaving fades out from whatever weight it has right now.
+        if (t.currentClip != entt::null) {
+            if (auto it = player.animations.find(t.currentClip); it != player.animations.end())
+                t.fades.push_back({ t.currentClip, layer, it->second.weight, 1.0f / duration });
+        }
+
+        // If newClip was still fading out from an earlier switch, cancel that fade; it resumes from its current weight.
+        std::erase_if(t.fades, [&](const AnimationFade& f) { return f.clip == newClip; });
+        t.currentClip = newClip;
+
+        if (player.animations.contains(newClip)) return true;
+
+        AnimationPlayDesc start = desc;
+        start.weight = 0.0f;                       // updateTransitions ramps it up
+        return animationBlend(reg, rigEntity, newClip, start);
     }
 
-    // "This is the clip that should be playing": a no-op if it already is, even if it has finished.
-    bool animationEnsure(entt::registry& reg, entt::entity rigEntity, entt::entity clip, const AnimationPlayDesc& desc) {
-        if (clip != entt::null && activeOf(playerOf(reg, rigEntity), clip))
-            return true;
-        return animationPlay(reg, rigEntity, clip, desc);
+    ActiveAnimation* animationFind(entt::registry& reg, entt::entity rig, entt::entity clip) {
+        AnimationPlayer* p = playerOf(reg, rig);
+        if (!p) return nullptr;
+        if (clip == entt::null) return p->animations.empty() ? nullptr : &p->animations.begin()->second;
+        auto it = p->animations.find(clip);
+        return it == p->animations.end() ? nullptr : &it->second;
     }
 
-    void animationRemove(entt::registry& reg, entt::entity rigEntity, entt::entity clip) {
-        AnimationPlayer* player = playerOf(reg, rigEntity);
-        const Rig* rig = player ? reg.try_get<Rig>(rigEntity) : nullptr;
-        if (!rig || clip == entt::null)
-            return;
-        const auto it = std::find_if(player->animations.begin(), player->animations.end(),
-            [&](const ActiveAnimation& anim) { return anim.clip == clip; });
-        if (it == player->animations.end())
-            return;
-
-        player->animations.erase(it);
-        // Applied right away so nodes that lose their only driver don't sit frozen until the next update.
-        applyBlend(reg, *rig, player->animations, true);
-    }
-
-    // Back to the rest pose with nothing playing. Pause, by contrast, freezes the pose where it is.
-    void animationStop(entt::registry& reg, entt::entity rigEntity) {
-        AnimationPlayer* player = playerOf(reg, rigEntity);
-        const Rig* rig = player ? reg.try_get<Rig>(rigEntity) : nullptr;
-        if (!rig)
-            return;
-        player->animations.clear();
-        restoreRestPose(reg, *rig);
-    }
-
-    ActiveAnimation* animationFind(entt::registry& reg, entt::entity rigEntity, entt::entity clip) {
-        return activeOf(playerOf(reg, rigEntity), clip);
-    }
-
-    const ActiveAnimation* animationFind(const entt::registry& reg, entt::entity rigEntity, entt::entity clip) {
-        return activeOf(playerOf(reg, rigEntity), clip);
+    const ActiveAnimation* animationFind(const entt::registry& reg, entt::entity rig, entt::entity clip) {
+        const AnimationPlayer* p = playerOf(reg, rig);
+        if (!p) return nullptr;
+        if (clip == entt::null) return p->animations.empty() ? nullptr : &p->animations.begin()->second;
+        auto it = p->animations.find(clip);
+        return it == p->animations.end() ? nullptr : &it->second;
     }
 
     std::vector<float> animationMask(const entt::registry& reg, entt::entity rigEntity,
@@ -426,86 +428,22 @@ namespace roj {
         return animationMask(reg, rigEntity, { root }, inside, outside);
     }
 
-    void animationPause(entt::registry& reg, entt::entity rigEntity) {
-        if (AnimationPlayer* player = playerOf(reg, rigEntity))
-            for (ActiveAnimation& anim : player->animations)
-                anim.playing = false;
-    }
-
-    // Continues from where it paused. It does not replay a finished one-shot; that is animationPlay's job.
-    void animationResume(entt::registry& reg, entt::entity rigEntity) {
-        if (AnimationPlayer* player = playerOf(reg, rigEntity))
-            for (ActiveAnimation& anim : player->animations)
-                if (reg.valid(anim.clip))
-                    anim.playing = true;
-    }
-
-    void animationSetSpeed(entt::registry& reg, entt::entity rigEntity, float speed, entt::entity clip) {
-        if (ActiveAnimation* anim = activeOf(playerOf(reg, rigEntity), clip))
-            anim->speed = speed;
-    }
-
-    // Applies the pose immediately, because animationUpdate skips paused players (needed for timeline scrubbing).
-    void animationSeek(entt::registry& reg, entt::entity rigEntity, float phase, entt::entity clip) {
-        AnimationPlayer* player = playerOf(reg, rigEntity);
-        ActiveAnimation* anim = activeOf(player, clip);
-        const AnimationClip* data = anim ? clipOf(reg, anim->clip) : nullptr;
-        const Rig* rig = data ? reg.try_get<Rig>(rigEntity) : nullptr;
-        if (!rig)
-            return;
-
-        anim->time = std::clamp(phase, 0.0f, 1.0f) * data->duration;
-        applyBlend(reg, *rig, player->animations, false);
-    }
-
-    entt::entity animationCurrent(const entt::registry& reg, entt::entity rigEntity) {
-        const ActiveAnimation* anim = activeOf(playerOf(reg, rigEntity), entt::null);
-        return anim ? anim->clip : entt::null;
-    }
-
-    bool animationIsPlaying(const entt::registry& reg, entt::entity rigEntity, entt::entity clip) {
-        const AnimationPlayer* player = playerOf(reg, rigEntity);
-        if (!player)
-            return false;
-        if (clip == entt::null)
-            return std::any_of(player->animations.begin(), player->animations.end(),
-                [](const ActiveAnimation& anim) { return anim.playing; });
-        const ActiveAnimation* anim = activeOf(player, clip);
-        return anim && anim->playing;
-    }
-
-    // A non-looping clip that ran to the end in the direction it was travelling.
-    bool animationFinished(const entt::registry& reg, entt::entity rigEntity, entt::entity clip) {
-        const ActiveAnimation* anim = activeOf(playerOf(reg, rigEntity), clip);
-        if (!anim || anim->playing || anim->loop)
-            return false;
-        const AnimationClip* data = clipOf(reg, anim->clip);
-        return data && (anim->speed >= 0.0f ? anim->time >= data->duration : anim->time <= 0.0f);
-    }
-
-    float animationPhase(const entt::registry& reg, entt::entity rigEntity, entt::entity clip) {
-        const ActiveAnimation* anim = activeOf(playerOf(reg, rigEntity), clip);
-        const AnimationClip* data = anim ? clipOf(reg, anim->clip) : nullptr;
-        return data && data->duration > 0.0f ? anim->time / data->duration : 0.0f;
-    }
-
     void animationUpdate(entt::registry& reg, float dt) {
         reg.view<AnimationPlayer, Rig>().each([&](AnimationPlayer& player, const Rig& rig) {
             bool advanced = false;
-            for (ActiveAnimation& anim : player.animations) {
+            for (auto&& [_, anim] : player.animations) {
                 if (!anim.playing)
                     continue;
                 const AnimationClip* clip = clipOf(reg, anim.clip);
-                if (!clip)
-                    continue;
+                if (!clip) continue;
                 anim.time = wrapTime(anim.time + dt * anim.speed, clip->duration, anim.loop, anim.playing);
                 advanced = true;
             }
-            // Paused and finished animations keep contributing at their frozen time while others move.
-            // With nothing moving the pose is left alone.
-            if (advanced)
+            if (advanced) {
+                updateTransitions(reg, rig, player, dt);
                 applyBlend(reg, rig, player.animations, false);
-            });
+            }
+        });
     }
 
     void skinUpdate(entt::registry& reg) {
@@ -516,8 +454,6 @@ namespace roj {
             if (!rig)
                 return;
 
-            // The renderer multiplies by the mesh's own world matrix afterwards, so the palette
-            // must land in the mesh's local space: undo that matrix here.
             const glm::mat4 meshFromWorld = glm::inverse(globalMatrixOf(reg, entity));
 
             skin.matrices.resize(rig->joints.size());

@@ -19,7 +19,7 @@
 #include <asset/texture.h>
 #include <core/system.h>
 #include <editor/scene.h>
-#include <entity/animation.h>
+#include <animation/animation.h>
 #include <entity/camera.h>
 #include <entity/tps_camera.h>
 #include <entity/transform.h>
@@ -29,6 +29,8 @@
 #include <imgui_impl_sdl3.h>
 
 #include <game/game.h>
+
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -95,10 +97,14 @@ int main(int argc, char** argv) {
     }
 
     imguiInit(platform);
-    renderer.settings.envIntensity = 0.5f;   // default 1.0
-    renderer.settings.autoExposure = false;
-    renderer.settings.exposure = 1.0f;
-    renderer.settings.ssaoIntensity = 1.0f;
+    renderer.settings.autoExposure = 0;   // default 1.0
+    renderer.settings.ssao = 1;   // default 1.0
+    renderer.settings.ssaoIntensity = 2.0f;   // default 1.0
+
+    renderer.settings.envIntensity = 0.5f;
+    renderer.settings.bloomThreshold = 1.5f;
+    
+
 	auto nameOf = [](const entt::registry& reg, entt::entity entity) -> const char* {
 		const auto* name = reg.try_get<std::string>(entity);
 		return name ? name->c_str() : nullptr;
@@ -131,7 +137,7 @@ int main(int argc, char** argv) {
 
         roj::draw_scene_editor(editor, registry);
         roj::draw_camera_fields(camera);
-
+        //roj::scene_ui::animation_windows(editor, registry);
         ImGui::Render();
         ImGui_Implbgfx_RenderDrawLists(ImGui::GetDrawData());
         ImGui::RenderPlatformWindowsDefault();

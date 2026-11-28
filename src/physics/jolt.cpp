@@ -4,6 +4,7 @@
 #include <thread>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <utility>
@@ -11,21 +12,27 @@
 
 
 #include <Jolt/Core/Factory.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/RegisterTypes.h>
+#include <glm/gtc/quaternion.hpp>
 #include <gfx/resource.h>
 #include <entity/transform.h>
 
 namespace roj {
     namespace {
+        constexpr float kGroundTolerance = 0.05f;  // how far above a surface still counts as standing on it
+
         glm::vec3 toGlm(JPH::Vec3Arg v) { return { v.GetX(), v.GetY(), v.GetZ() }; }
         uint32_t attributeBytes(const GfxVertexAttribute& a) {
             switch (a.format) {
@@ -37,6 +44,62 @@ namespace roj {
             case GfxVertexFormat::Half:   return 2u * a.component;
             default:                      return 4u * a.component;  // Float, Int32, Uint32
             }
+        }
+
+        glm::quat toGlm(JPH::QuatArg q) { return glm::quat(q.GetW(), q.GetX(), q.GetY(), q.GetZ()); }
+
+        // Builds the Jolt shape for a body description. Null if it can't be built.
+        JPH::ShapeRefC makeShape(const PhysicsBodyDesc& d) {
+            constexpr float kMinDim = 1e-3f;
+            const float sx = std::max(std::abs(d.size.x), kMinDim);
+            const float sy = std::max(std::abs(d.size.y), kMinDim);
+            const float sz = std::max(std::abs(d.size.z), kMinDim);
+
+            JPH::Shape::ShapeResult r;
+            switch (d.shape) {
+            case ColliderShape::Box: {
+                const JPH::Vec3 half(0.5f * sx, 0.5f * sy, 0.5f * sz);
+                r = JPH::BoxShapeSettings(half, std::min(JPH::cDefaultConvexRadius, half.ReduceMin())).Create();
+                break;
+            }
+            case ColliderShape::Sphere:
+                r = JPH::SphereShapeSettings(sx).Create();
+                break;
+            case ColliderShape::Capsule:
+                r = JPH::CapsuleShapeSettings(0.5f * sy, sx).Create();  // (half cylinder height, radius)
+                break;
+            case ColliderShape::Cylinder: {
+                const float half = 0.5f * sy;
+                r = JPH::CylinderShapeSettings(half, sx, std::min({ JPH::cDefaultConvexRadius, half, sx })).Create();
+                break;
+            }
+            case ColliderShape::Cone: {
+                // Jolt has no cone primitive: hull of the apex (+Y) and a base ring, like shapes::cone.
+                constexpr int kRing = 24;
+                std::vector<JPH::Vec3> pts;
+                pts.reserve(kRing + 2);
+                pts.emplace_back(0.0f, 0.5f * sy, 0.0f);
+                pts.emplace_back(0.0f, -0.5f * sy, 0.0f);
+                for (int i = 0; i < kRing; ++i) {
+                    const float a = 2.0f * 3.14159265358979f * float(i) / float(kRing);
+                    pts.emplace_back(sx * std::cos(a), -0.5f * sy, sx * std::sin(a));
+                }
+                r = JPH::ConvexHullShapeSettings(pts.data(), int(pts.size()), 0.0f).Create();
+                break;
+            }
+            }
+            if (r.HasError()) return nullptr;
+            return r.Get();
+        }
+
+        // Runs when a PhysicsBody component is removed or its entity destroyed.
+        void onBodyDestroyed(entt::registry& reg, entt::entity e) {
+            auto* w = reg.ctx().find<PhysicsWorld>();
+            if (!w) return;
+            JPH::BodyInterface& bi = w->system->GetBodyInterface();
+            const JPH::BodyID id = reg.get<PhysicsBody>(e).id;
+            bi.RemoveBody(id);
+            bi.DestroyBody(id);
         }
 
         struct StaticMeshBuilder {
@@ -94,6 +157,8 @@ namespace roj {
         JPH::Factory::sInstance = new JPH::Factory();
         JPH::RegisterTypes();
 
+        reg.on_destroy<PhysicsBody>().connect<&onBodyDestroyed>();
+
         auto& w = reg.ctx().emplace<PhysicsWorld>();
         const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
         w.layers = std::make_unique<PhysicsLayers>();
@@ -113,7 +178,10 @@ namespace roj {
     }
 
     void physicsShutdown(entt::registry& reg) {
+        for (auto&& [e, pc] : reg.view<PhysicsCharacter>().each()) pc.body->RemoveFromPhysicsSystem();
         reg.clear<PhysicsCharacter>();          // characters must die before the system they live in
+        reg.clear<PhysicsBody>();               // removes the bodies from the world (listener still connected)
+        reg.on_destroy<PhysicsBody>().disconnect<&onBodyDestroyed>();
         reg.ctx().erase<PhysicsWorld>();
         JPH::UnregisterTypes();
         delete JPH::Factory::sInstance;
@@ -123,6 +191,55 @@ namespace roj {
     void physicsStep(entt::registry& reg, float dt) {
         auto& w = reg.ctx().get<PhysicsWorld>();
         w.system->Update(dt, 1, w.temp.get(), w.jobs.get());
+
+        // Ground state is derived from where the bodies ended up, so refresh it after every step.
+        for (auto&& [e, pc] : reg.view<PhysicsCharacter>().each()) pc.body->PostSimulation(kGroundTolerance);
+
+        // Dynamic bodies drive their Transform. Sleeping bodies didn't move, so skip them.
+        JPH::BodyInterface& bi = w.system->GetBodyInterface();
+        for (auto&& [e, body] : reg.view<PhysicsBody>().each()) {
+            if (!bi.IsActive(body.id)) continue;
+            JPH::RVec3 pos;
+            JPH::Quat rot;
+            bi.GetPositionAndRotation(body.id, pos, rot);
+            reg.patch<Transform>(e, [&](Transform& t) {
+                t.position = toGlm(pos);
+                t.rotation = toGlm(rot);
+                });
+        }
+    }
+
+    bool physicsAddBody(entt::registry& reg, entt::entity e, const PhysicsBodyDesc& d) {
+        auto& w = reg.ctx().get<PhysicsWorld>();
+        const JPH::ShapeRefC shape = makeShape(d);
+        if (!shape) return false;
+
+        if (reg.all_of<PhysicsBody>(e)) reg.remove<PhysicsBody>(e);  // replace: drops the old body
+
+        const Transform& t = reg.get<Transform>(e);
+        JPH::BodyCreationSettings s(shape, JPH::RVec3(t.position.x, t.position.y, t.position.z),
+            JPH::Quat(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w),
+            JPH::EMotionType::Dynamic, kLayerProp);
+        s.mFriction = d.friction;
+        s.mRestitution = d.restitution;
+        s.mLinearDamping = d.linearDamping;
+        s.mAngularDamping = d.angularDamping;
+        s.mLinearVelocity = JPH::Vec3(d.linearVelocity.x, d.linearVelocity.y, d.linearVelocity.z);
+        s.mAngularVelocity = JPH::Vec3(d.angularVelocity.x, d.angularVelocity.y, d.angularVelocity.z);
+        s.mMotionQuality = d.continuousCollision ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
+        s.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        s.mMassPropertiesOverride.mMass = std::max(d.mass, 1e-3f);
+        s.mUserData = std::uint64_t(entt::to_integral(e));
+
+        const JPH::BodyID id = w.system->GetBodyInterface().CreateAndAddBody(s, JPH::EActivation::Activate);
+        if (id.IsInvalid()) return false;  // out of bodies
+
+        reg.emplace<PhysicsBody>(e, PhysicsBody{ id });
+        return true;
+    }
+
+    void physicsRemoveBody(entt::registry& reg, entt::entity e) {
+        reg.remove<PhysicsBody>(e);  // the on_destroy listener removes it from Jolt
     }
 
     void physicsAddCharacter(entt::registry& reg, entt::entity e, const CharacterDesc& d) {
@@ -135,41 +252,40 @@ namespace roj {
             JPH::Vec3(0.0f, 0.5f * d.height, 0.0f), JPH::Quat::sIdentity(),
             new JPH::CapsuleShape(0.5f * cylinder, d.radius)).Create().Get();
 
-        JPH::Ref<JPH::CharacterVirtualSettings> s = new JPH::CharacterVirtualSettings();
+        JPH::Ref<JPH::CharacterSettings> s = new JPH::CharacterSettings();
         s->mShape = shape;
         s->mUp = JPH::Vec3::sAxisY();
         s->mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -d.radius);  // only the lower hemisphere can "stand"
         s->mMaxSlopeAngle = JPH::DegreesToRadians(d.maxSlopeDeg);
         s->mMass = d.mass;
+        s->mLayer = kLayerMoving;
 
         const glm::vec3 p = reg.get<Transform>(e).position;
         auto& c = reg.emplace<PhysicsCharacter>(e);
         c.jumpSpeed = d.jumpSpeed;
-        c.body = new JPH::CharacterVirtual(s, JPH::RVec3(p.x, p.y, p.z), JPH::Quat::sIdentity(), w.system.get());
+        c.body = new JPH::Character(s, JPH::RVec3(p.x, p.y, p.z), JPH::Quat::sIdentity(), 0, w.system.get());
+        c.body->AddToPhysicsSystem(JPH::EActivation::Activate);
     }
 
-    void physicsCharacterMove(entt::registry& reg, entt::entity e, const glm::vec3& velocity, bool jump, float dt) {
-        auto& w = reg.ctx().get<PhysicsWorld>();
+    bool physicsCharacterGrounded(entt::registry& reg, entt::entity e) {
         auto& pc = reg.get<PhysicsCharacter>(e);
-        JPH::CharacterVirtual& c = *pc.body;
+        JPH::Character& c = *pc.body;
+        return c.GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
+    }
+    void physicsCharacterMove(entt::registry& reg, entt::entity e, const glm::vec3& velocity, bool jump, float /*dt*/) {
+        auto& pc = reg.get<PhysicsCharacter>(e);
+        JPH::Character& c = *pc.body;
 
-        const JPH::Vec3 gravity = w.system->GetGravity();
         const float vy = c.GetLinearVelocity().GetY();
         const bool  onGround = c.GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
 
-        // Vertical velocity is ours to integrate. Standing and not already rising => rest or jump.
+        // Gravity is integrated by the physics step. Standing and not already rising => rest or jump.
         float vertical = vy;
         if (onGround && vy < 0.1f)
             vertical = jump ? pc.jumpSpeed : 0.0f;
-        vertical += gravity.GetY() * dt;
 
+        c.Activate();  // a body at rest falls asleep, a character must not
         c.SetLinearVelocity(JPH::Vec3(velocity.x, vertical, velocity.z));
-
-        JPH::CharacterVirtual::ExtendedUpdateSettings ext;  // defaults: stick to floor, walk small stairs
-        c.ExtendedUpdate(dt, gravity, ext,
-            w.system->GetDefaultBroadPhaseLayerFilter(kLayerMoving),
-            w.system->GetDefaultLayerFilter(kLayerMoving),
-            {}, {}, *w.temp);
     }
 
     glm::vec3 physicsCharacterPosition(const entt::registry& reg, entt::entity e) {
@@ -221,11 +337,16 @@ namespace roj {
             JPH::RMat44::sTranslation(JPH::RVec3(from.x, from.y, from.z)),
             JPH::Vec3(delta.x, delta.y, delta.z));
 
+        // Characters are real bodies now, so the sweep has to skip them or it would hit the player itself.
+        JPH::IgnoreMultipleBodiesFilter characters;
+        for (auto&& [e, pc] : reg.view<PhysicsCharacter>().each()) characters.IgnoreBody(pc.body->GetBodyID());
+
         JPH::ShapeCastSettings settings;
         JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> hit;
         w.system->GetNarrowPhaseQuery().CastShape(cast, settings, JPH::RVec3::sZero(), hit,
             w.system->GetDefaultBroadPhaseLayerFilter(kLayerMoving),
-            w.system->GetDefaultLayerFilter(kLayerMoving));
+            w.system->GetDefaultLayerFilter(kLayerMoving),
+            characters);
 
         return (hit.HadHit() ? hit.mHit.mFraction : 1.0f) * glm::length(to - from);
     }

@@ -5,7 +5,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <entt/entity/fwd.hpp>
 #include <entt/entity/entity.hpp>
-
+#include <editor/scene/animation_editor.h>
 namespace roj {
 	struct Camera;
 	struct FlyController;
@@ -37,6 +37,7 @@ namespace roj {
 		std::vector<Edge> edges;                        // sorted by parent
 		std::vector<entt::entity> roots;
 		std::vector<entt::entity> crumbs;
+		scene_ui::AnimationEditorState animation;
 	};
 
 	void draw_scene_editor(SceneEditor& editor, entt::registry& reg);

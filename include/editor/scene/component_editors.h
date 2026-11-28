@@ -26,12 +26,12 @@ namespace roj::scene_ui {
 
 	// camera_editors.cpp
 	bool camera_body(SceneEditor& ed, entt::registry& reg, entt::entity e, Camera& c);
-	bool fly_controller_body(SceneEditor& ed, entt::registry& reg, entt::entity e, FlyController& c);
 
 	// animation_editors.cpp
 	bool animation_player_body(SceneEditor& ed, entt::registry& reg, entt::entity e, AnimationPlayer& p);
 	void rig_body(SceneEditor& ed, const entt::registry& reg, entt::entity e, const Rig& rig);
 	void skin_palette_body(SceneEditor& ed, const entt::registry& reg, entt::entity e, const SkinPalette& skin);
 	void clip_body(SceneEditor& ed, const entt::registry& reg, entt::entity e, const AnimationClip& clip);
+	void animation_windows(SceneEditor& ed, entt::registry& reg);
 
 }

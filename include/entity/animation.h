@@ -11,7 +11,7 @@
 #include <entt/core/fwd.hpp>
 #include <entt/entity/fwd.hpp>
 #include <entt/entity/entity.hpp>
-
+#include <entt/container/dense_map.hpp>
 namespace roj {
 
 
@@ -53,14 +53,25 @@ namespace roj {
         float speed = 1.0f;
         bool loop = true;
         bool playing = false;
-
-        float weight = 1.0f;                // whole-animation blend weight
-        std::vector<float> boneWeights;     // the mask: per node index. Empty = 1 everywhere; a non-empty mask
+        float weight = 1.0f;// whole-animation blend weight
+        std::vector<float> boneWeights;    
         bool meshSpaceRotation = false;
     };
 
+    struct AnimationFade {
+        entt::entity clip = entt::null;
+        entt::id_type layer = entt::null;
+        float weight = 0.0f;
+        float rate = 0.0f;
+    };
+
+    struct AnimationTransition {
+		entt::entity currentClip = entt::null;
+        std::vector<AnimationFade> fades;
+    };
     struct AnimationPlayer {
-        std::vector<ActiveAnimation> animations;
+        entt::dense_map<entt::entity, ActiveAnimation> animations;
+		entt::dense_map<entt::id_type, AnimationTransition> transitions;
     };
 
     struct AnimationPlayDesc {
@@ -77,47 +88,22 @@ namespace roj {
         std::vector<glm::mat4> matrices;
     };
 
-
-    // `names[i]` is the name of `nodes[i]`. Names are only used to look nodes up (rigFindNode, animationMask).
+    // parents[i] < i is guaranteed
     Rig makeRig(const entt::registry& reg, std::vector<entt::entity> nodes, std::vector<entt::id_type> parents, std::vector<std::string> names, std::vector<RigJoint> joints);
 
-    // Node index for a name, or Rig::npos.
     size_t rigFindNode(const Rig& rig, std::string_view name);
-
 
     entt::entity animationFindClip(const entt::registry& reg, std::string_view name);
 
-    void animationPlay(entt::registry& reg, entt::entity rigEntity, entt::entity clip, bool loop = true);
     bool animationPlay(entt::registry& reg, entt::entity rigEntity, entt::entity clip, const AnimationPlayDesc& desc);
-    bool animationPlay(entt::registry& reg, entt::entity rigEntity, std::string_view clipName, const AnimationPlayDesc& desc = {});
-
-
     bool animationBlend(entt::registry& reg, entt::entity rigEntity, entt::entity clip, const AnimationPlayDesc& desc = {});
-    bool animationBlend(entt::registry& reg, entt::entity rigEntity, std::string_view clipName, const AnimationPlayDesc& desc = {});
-
-    bool animationEnsure(entt::registry& reg, entt::entity rigEntity, entt::entity clip, const AnimationPlayDesc& desc = {});
-
-    void animationRemove(entt::registry& reg, entt::entity rigEntity, entt::entity clip);
-    void animationStop(entt::registry& reg, entt::entity rigEntity);
-
+	bool animationTransition(entt::registry& reg, entt::entity rigEntity, entt::entity clip, entt::id_type layer, const AnimationPlayDesc& desc = {});
 
     ActiveAnimation* animationFind(entt::registry& reg, entt::entity rigEntity, entt::entity clip = entt::null);
     const ActiveAnimation* animationFind(const entt::registry& reg, entt::entity rigEntity, entt::entity clip = entt::null);
 
     std::vector<float> animationMask(const entt::registry& reg, entt::entity rigEntity, std::initializer_list<std::string_view> roots, float inside = 1.0f, float outside = 0.0f);
     std::vector<float> animationMask(const entt::registry& reg, entt::entity rigEntity, std::string_view root, float inside = 1.0f, float outside = 0.0f);
-
-    void animationPause(entt::registry& reg, entt::entity rigEntity);
-    void animationResume(entt::registry& reg, entt::entity rigEntity);
-
-    // `clip` names one active animation; entt::null means the primary one (animationIsPlaying: any of them).
-    void animationSetSpeed(entt::registry& reg, entt::entity rigEntity, float speed, entt::entity clip = entt::null);
-    void animationSeek(entt::registry& reg, entt::entity rigEntity, float phase, entt::entity clip = entt::null);
-
-    entt::entity animationCurrent(const entt::registry& reg, entt::entity rigEntity);   // the primary animation's clip
-    bool  animationIsPlaying(const entt::registry& reg, entt::entity rigEntity, entt::entity clip = entt::null);
-    bool  animationFinished(const entt::registry& reg, entt::entity rigEntity, entt::entity clip = entt::null);
-    float animationPhase(const entt::registry& reg, entt::entity rigEntity, entt::entity clip = entt::null);
 
     void animationUpdate(entt::registry& reg, float dt);
     void skinUpdate(entt::registry& reg);

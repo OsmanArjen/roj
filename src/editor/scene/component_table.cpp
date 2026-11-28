@@ -47,11 +47,10 @@ namespace roj::scene_ui {
 			inspect_row<Node, node_body>("Transform::Node"),
 			hidden_row<Transform::GlobalMatrix>(), // summarised inside the Transform section
 			edit_row<Camera, camera_body>("Camera", { "CAM", IM_COL32(190, 120, 40, 255) }),
-			edit_row<FlyController, fly_controller_body>("FlyController"),
-			edit_row<AnimationPlayer, animation_player_body>("AnimationPlayer", { "ANIM", IM_COL32(60, 150, 90, 255) }),
-			inspect_row<Rig, rig_body>("Rig", { "RIG", IM_COL32(130, 90, 180, 255) }),
-			inspect_row<SkinPalette, skin_palette_body>("SkinPalette", { "SKIN", IM_COL32(50, 140, 160, 255) }),
-			inspect_row<AnimationClip, clip_body>("AnimationClip", { "CLIP", IM_COL32(170, 150, 50, 255) }),
+			//edit_row<AnimationPlayer, animation_player_body>("AnimationPlayer", { "ANIM", IM_COL32(60, 150, 90, 255) }),
+			//inspect_row<Rig, rig_body>("Rig", { "RIG", IM_COL32(130, 90, 180, 255) }),
+			//inspect_row<SkinPalette, skin_palette_body>("SkinPalette", { "SKIN", IM_COL32(50, 140, 160, 255) }),
+			//inspect_row<AnimationClip, clip_body>("AnimationClip", { "CLIP", IM_COL32(170, 150, 50, 255) }),
 		};
 		return table;
 	}

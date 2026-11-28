@@ -17,7 +17,8 @@
 #include <gfx/resource.h>
 #include <gfx/resource/material.h>
 
-#include <entity/animation.h>
+#include <animation/animation.h>
+#include <entt/container/table.hpp>
 namespace roj {
 
     struct EmbeddedTexture {
@@ -37,13 +38,20 @@ namespace roj {
         std::vector<uint8_t> skinned;          
     };
 
-    struct ModelJoint { entt::id_type node; glm::mat4 inverseBindMatrix; };
+    struct ModelRig {
+		using name_t = std::string;
+        struct RigNode { entt::id_type sceneNode = entt::null; entt::id_type parentIdx = entt::null; };
+        entt::table<RigNode, name_t> nodes;
+		std::vector<RigJoint> joints;
+
+    };
 
     struct ModelAsset {
         static void on_construct(entt::registry& registry, const entt::entity entt);
         std::string modelPath, assetPath, log;
-        NodeTable nodes;                       
-        std::vector<ModelJoint> joints;
+        NodeTable nodes;
+        ModelRig rig;
+        std::vector<entt::id_type> armatures;
         std::vector<GfxMeshData> meshes;
         std::vector<AnimationClip> animations;
         std::vector<std::shared_ptr<aiMaterial>> materials;
@@ -59,7 +67,7 @@ namespace roj {
     struct ModelScene {
         std::string modelPath, assetPath, log;
         NodeTable nodes;                       // empty means "no model"; the root is row 0
-        std::vector<ModelJoint> joints;
+        ModelRig rig;
         std::vector<entt::entity> meshes;
         std::vector<entt::entity> animations;
         std::vector<GfxPbrMaterial> materials;

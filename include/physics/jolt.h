@@ -8,6 +8,13 @@
 #include <Jolt/Physics/Character/Character.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 
+#include <Jolt/Physics/Ragdoll/Ragdoll.h>
+#include <Jolt/Skeleton/Skeleton.h>
+#include <Jolt/Skeleton/SkeletonPose.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
+
 #include <entt/entity/registry.hpp>
 #include <glm/glm.hpp>
 
@@ -74,7 +81,7 @@ namespace roj {
         float radius = 0.35f;
         float maxSlopeDeg = 50.0f;
         float mass = 70.0f;
-        float jumpSpeed = 5.0f;
+        float jumpSpeed = 15.0f;
     };
     struct StaticMeshCollider {};
 

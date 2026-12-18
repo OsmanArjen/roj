@@ -1,6 +1,15 @@
 #pragma once
 #include <cstdint>
+
 #include <glm/glm.hpp>
+
+// Input data + input events. Nothing in here knows about SDL or the platform
+// system: consumers include this header, read InputState from the registry
+// ctx and/or listen to the events on the entt::dispatcher.
+//
+//   ctx data   : InputMap (bindings), InputState (per-frame snapshot)
+//   events     : ActionPressed / ActionReleased   (platform -> everyone)
+//                BindInput / UnbindAction         (anyone   -> platform)
 
 namespace roj {
 
@@ -8,62 +17,90 @@ namespace roj {
 
     enum Action : ActionMask {
         ActNone = 0,
-        ActQuit = ActionMask(1) << 0,    // Esc
-        ActToggleMouse = ActionMask(1) << 1,    // Tab
-        ActToggleHud = ActionMask(1) << 2,    // F1
-        ActToggleStats = ActionMask(1) << 3,    // F2
-        ActToggleWireframe = ActionMask(1) << 4,    // F3
-        ActToggleVsync = ActionMask(1) << 5,    // F4
-        ActCycleMsaa = ActionMask(1) << 6,    // F5
-        ActToggleFullscreen = ActionMask(1) << 7,    // F11
-        ActMoveForward = ActionMask(1) << 8,    // W
-        ActMoveBack = ActionMask(1) << 9,    // S
-        ActMoveLeft = ActionMask(1) << 10,   // A
-        ActMoveRight = ActionMask(1) << 11,   // D
-        ActMoveUp = ActionMask(1) << 12,   // Space
-        ActMoveDown = ActionMask(1) << 13,   // Left Ctrl
-        ActMoveFast = ActionMask(1) << 14,   // Left Shift
-        ActTogglePause = ActionMask(1) << 15,   // P
-        ActUser = ActionMask(1) << 16,   // first app-defined bit
+        ActQuit = ActionMask(1) << 0,
+        ActToggleMouse = ActionMask(1) << 1,
+        ActToggleHud = ActionMask(1) << 2,
+        ActToggleStats = ActionMask(1) << 3,
+        ActToggleWireframe = ActionMask(1) << 4,
+        ActToggleVsync = ActionMask(1) << 5,
+        ActCycleMsaa = ActionMask(1) << 6,
+        ActToggleFullscreen = ActionMask(1) << 7,
+        ActMoveForward = ActionMask(1) << 8,
+        ActMoveBack = ActionMask(1) << 9,
+        ActMoveLeft = ActionMask(1) << 10,
+        ActMoveRight = ActionMask(1) << 11,
+        ActMoveUp = ActionMask(1) << 12,
+        ActMoveDown = ActionMask(1) << 13,
+        ActMoveFast = ActionMask(1) << 14,
+        ActTogglePause = ActionMask(1) << 15,
+        ActPointerPrimary = ActionMask(1) << 16,
+        ActPointerSecondary = ActionMask(1) << 17,
+        ActPointerMiddle = ActionMask(1) << 18,
+        ActUser = ActionMask(1) << 19,   // first app-defined bit
     };
 
-    enum MouseButton : uint32_t {
-        MouseLeft = 1u << 0,
-        MouseMiddle = 1u << 1,
-        MouseRight = 1u << 2,
-        MouseX1 = 1u << 3,
-        MouseX2 = 1u << 4,
+    inline constexpr uint32_t kMaxActions = 64;     // bits in ActionMask
+    inline constexpr uint32_t kMaxBindings = 128;
+
+    // ---------------------------------------------------------------- bindings
+
+    enum class InputSource : uint8_t {
+        Key,           // code is a raw SDL_Scancode value
+        MouseButton,   // code is a raw SDL mouse button value (SDL_BUTTON_LEFT == 1, ...)
     };
 
+    // No translation layer: `code` is exactly what SDL reports. Several bindings
+    // may share a code (one key -> several actions) or an action (several keys
+    // -> one action). `action` may itself carry more than one bit.
+    struct Binding {
+        InputSource source;
+        uint32_t    code;
+        ActionMask  action;
+    };
 
-    struct Input {
-        ActionMask pressed = 0;
-        ActionMask released = 0;
+    struct InputMap {
+        Binding  bindings[kMaxBindings] = {};
+        uint32_t count = 0;
+    };
+
+    // ------------------------------------------------------------------- state
+
+    // Written once per frame by the platform poll, read by everyone else.
+    // `held` is level state and survives across frames; everything else is
+    // cleared at the start of each poll.
+    struct InputState {
         ActionMask held = 0;
+        ActionMask pressed = 0;     // went down this frame
+        ActionMask released = 0;    // went up this frame
 
-        glm::vec2  lookDelta{ 0.0f };   
+        glm::vec2  lookDelta{ 0.0f };   // relative motion; only while the mouse is captured
         float      wheel = 0.0f;
+        glm::vec2  mousePos{ 0.0f };    // pixels, HiDPI aware
 
-        glm::vec2  mousePos{ 0.0f }; 
-        uint32_t   mouseHeld = 0;
-        uint32_t   mousePressed = 0;
-        uint32_t   mouseReleased = 0;
-
-        bool       mouseCaptured = false;
-        bool       focused = true;
-        bool       quit = false;
+        bool       mouseCaptured = false;   // effective: wanted && window focused
     };
 
-    inline bool inputPressed(const Input* in, ActionMask mask) { return (in->pressed & mask) != 0; }
-    inline bool inputReleased(const Input* in, ActionMask mask) { return (in->released & mask) != 0; }
-    inline bool inputHeld(const Input* in, ActionMask mask) { return (in->held & mask) != 0; }
+    // ------------------------------------------------------------------ events
+    // Plain structs. Edge events carry exactly one action bit.
 
+    struct ActionPressed { ActionMask action; };
+    struct ActionReleased { ActionMask action; };
 
-    inline float inputAxis(const Input* in, ActionMask negative, ActionMask positive) {
+    // Commands for the platform system; handled when the dispatcher is updated.
+    struct BindInput { Binding binding; };
+    struct UnbindAction { ActionMask action; };   // drops every binding that carries these bits
+
+    // ----------------------------------------------------------------- queries
+
+    inline bool inputPressed(const InputState& in, ActionMask mask) { return (in.pressed & mask) != 0; }
+    inline bool inputReleased(const InputState& in, ActionMask mask) { return (in.released & mask) != 0; }
+    inline bool inputHeld(const InputState& in, ActionMask mask) { return (in.held & mask) != 0; }
+
+    inline float inputAxis(const InputState& in, ActionMask negative, ActionMask positive) {
         return (inputHeld(in, positive) ? 1.0f : 0.0f) - (inputHeld(in, negative) ? 1.0f : 0.0f);
     }
 
-    inline glm::vec3 inputMoveAxes(const Input* in) {
+    inline glm::vec3 inputMoveAxes(const InputState& in) {
         return glm::vec3(inputAxis(in, ActMoveLeft, ActMoveRight),
             inputAxis(in, ActMoveDown, ActMoveUp),
             inputAxis(in, ActMoveBack, ActMoveForward));

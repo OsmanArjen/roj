@@ -14,7 +14,7 @@
 #include <entt/signal/delegate.hpp>
 #include <assimp/material.h>
 
-#include <gfx/resource.h>
+#include <gfx/resource/mesh.h>
 #include <gfx/resource/material.h>
 
 #include <animation/animation.h>
@@ -42,7 +42,7 @@ namespace roj {
 		using name_t = std::string;
         struct RigNode { entt::id_type sceneNode = entt::null; entt::id_type parentIdx = entt::null; };
         entt::table<RigNode, name_t> nodes;
-		std::vector<RigJoint> joints;
+		std::vector<SkinJoint> joints;
 
     };
 

@@ -214,7 +214,6 @@ namespace roj
 			}
 
 		}
-
-		reg.reset(entt::type_hash<Transform::ChangeFlag>::value());
+		reg.clear<Transform::ChangeFlag>();
 	}
 }

@@ -1,5 +1,5 @@
 #include <asset/model.h>
-#include <gfx/resource.h>
+#include <gfx/resource/mesh.h>
 #include <bimg/bimg.h>
 #include <bimg/encode.h>
 #include <bimg/decode.h>
@@ -37,7 +37,7 @@ namespace {
     using ainode_map_t = entt::dense_map<const aiNode*, entt::id_type>;
     struct NodeIndexMap {
         ainode_map_t scene;
-		std::vector<roj::RigJoint> joints; // joint index -> node index in ModelAsset::nodes
+		std::vector<roj::SkinJoint> joints; // joint index -> node index in ModelAsset::nodes
     };
     constexpr unsigned int kImportFlags =
         aiProcess_Triangulate |
@@ -243,9 +243,9 @@ namespace {
         return indices;
     }
 
-    uint32_t findOrAddJoint(roj::ModelAsset& model, std::vector<roj::RigJoint>& joints, entt::id_type nodeIdx, const aiMatrix4x4& offsetMatrix) {
+    uint32_t findOrAddJoint(roj::ModelAsset& model, std::vector<roj::SkinJoint>& joints, entt::id_type nodeIdx, const aiMatrix4x4& offsetMatrix) {
         const auto existing = std::find_if(joints.begin(), joints.end(),
-            [&](const roj::RigJoint& joint) { return joint.node == nodeIdx; });
+            [&](const roj::SkinJoint& joint) { return joint.node == nodeIdx; });
         if (existing != joints.end())
             return static_cast<uint32_t>(existing - joints.begin());
 
@@ -349,46 +349,44 @@ namespace {
         }
     }
 
-    void extractRig(roj::ModelAsset& model, std::vector<roj::RigJoint>& modelJoints) {
+    void extractRig(roj::ModelAsset& model, const std::vector<roj::SkinJoint>& modelJoints) {
         using model_target_id = entt::id_type;
         using rig_target_id = entt::id_type;
         if (model.armatures.empty() || modelJoints.empty()) return;
 
         const model_target_id armature = model.armatures.back();
+        const uint32_t count = model.nodes.subtrees[armature];
 
-        std::vector<model_target_id> targets{ armature };
-        for (const roj::AnimationClip& clip : model.animations)
-            for (const roj::AnimationChannel& channel : clip.channels)
-                targets.push_back(channel.node);
-        std::sort(targets.begin(), targets.end());
-        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        // Since [armature, armature + count) is contiguous DFS pre-order:
+        // rig_id = model_id - armature
+        model.rig.nodes.reserve(count);
+        for (rig_target_id i = 0; i < count; ++i) {
+            const model_target_id src = armature + i;
+            const rig_target_id rigParent = (i == 0)
+                ? entt::null
+                : static_cast<rig_target_id>(model.nodes.parents[src] - armature);
 
-        entt::dense_map<model_target_id, rig_target_id> modelToRig;
-        for (rig_target_id i = 0; i < targets.size(); ++i)
-            modelToRig[targets[i]] = i;
-
-        const auto rigParentOf = [&](model_target_id node) -> rig_target_id {
-            model_target_id parent = model.nodes.parents[node];
-            while (parent != entt::null && parent != armature && !modelToRig.contains(parent))
-                parent = model.nodes.parents[parent];
-            return parent == entt::null ? entt::null : modelToRig.at(parent);
-            };
-
-        model.rig.nodes.reserve(targets.size());
-        for (rig_target_id i = 0; i < targets.size(); ++i) {
             model.rig.nodes.emplace();
-            model.rig.nodes[i] = std::make_tuple(roj::ModelRig::RigNode{ targets[i], rigParentOf(targets[i]) },
-                model.nodes.names[targets[i]]);
+            model.rig.nodes[i] = std::make_tuple(
+                roj::ModelRig::RigNode{ src, rigParent },
+                model.nodes.names[src]
+            );
         }
 
         model.rig.joints.reserve(modelJoints.size());
-        for (const roj::RigJoint& joint : modelJoints)
-            if (const auto it = modelToRig.find(joint.node); it != modelToRig.end())
-                model.rig.joints.push_back({ it->second, joint.inverseBind });
+        for (const roj::SkinJoint& joint : modelJoints) {
+            if (joint.node >= armature && joint.node < armature + count) {
+                model.rig.joints.push_back({ joint.node - armature, joint.inverseBind });
+            }
+        }
 
-        for (roj::AnimationClip& clip : model.animations)
-            for (roj::AnimationChannel& channel : clip.channels)
-                channel.node = modelToRig.at(channel.node);
+        for (roj::AnimationClip& clip : model.animations) {
+            for (roj::AnimationChannel& channel : clip.channels) {
+                if (channel.node >= armature && channel.node < armature + count) {
+                    channel.node -= armature;
+                }
+            }
+        }
     }
 } 
 

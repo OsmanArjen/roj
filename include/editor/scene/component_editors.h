@@ -16,7 +16,7 @@
 #include <editor/scene/hierarchy.h> // Node
 #include <entity/transform.h>
 #include <entity/camera.h>
-#include <entity/animation.h>
+#include <animation/animation.h>
 
 namespace roj::scene_ui {
 

@@ -3,7 +3,7 @@
 #include <glm/glm.hpp>
 #include <entt/entity/fwd.hpp>
 #include <gfx/resource/material.h>
-#include <gfx/resource.h>// GfxPbrMaterial -- adjust to your actual filename
+#include <gfx/resource/mesh.h>// GfxPbrMaterial -- adjust to your actual filename
 
 namespace roj {
 

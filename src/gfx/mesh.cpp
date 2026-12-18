@@ -1,4 +1,4 @@
-#include <gfx/resource.h>
+#include <gfx/resource/mesh.h>
 
 #include <algorithm>
 #include <cstring>
@@ -8,7 +8,7 @@
 #include <entt/entity/registry.hpp>
 
 #include <app/log.h>
-#include <gfx/common.h>
+
 
 namespace roj {
 
@@ -87,10 +87,12 @@ namespace roj {
 
         void freeMesh(entt::registry& reg, entt::entity id) {
             const GfxMeshHandle* h = reg.try_get<GfxMeshHandle>(id);
-            if (!h)
-                return;
-            gfxDestroyHandle(bgfx::VertexBufferHandle{ h->vbh });
-            gfxDestroyHandle(bgfx::IndexBufferHandle{ h->ibh });
+            if (!h) return;
+            if (bgfx::isValid(bgfx::VertexBufferHandle{ h->vbh }))
+                bgfx::destroy(bgfx::VertexBufferHandle{ h->vbh });
+
+            if (bgfx::isValid(bgfx::IndexBufferHandle{ h->ibh }))
+                bgfx::destroy(bgfx::IndexBufferHandle{ h->ibh });
             reg.remove<GfxMeshHandle>(id);   // never leave a dangling handle behind
         }
 
@@ -148,8 +150,8 @@ namespace roj {
             const bgfx::VertexBufferHandle vbh = bgfx::createVertexBuffer(vmem, layout);
             const bgfx::IndexBufferHandle  ibh = bgfx::createIndexBuffer(imem, indexFlags);
             if (!bgfx::isValid(vbh) || !bgfx::isValid(ibh)) {
-                gfxDestroyHandle(vbh);
-                gfxDestroyHandle(ibh);
+				bgfx::destroy(vbh);
+				bgfx::destroy(ibh);
                 logWrite(LogError, "Mesh (entity %u): bgfx buffer creation failed", eid);
                 return;
             }

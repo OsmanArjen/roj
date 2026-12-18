@@ -2,7 +2,7 @@
 #include <asset/texture.h>
 #include <asset/model.h>
 
-#include <gfx/resource.h>
+#include <gfx/resource/mesh.h>
 
 #include <entity/transform.h>
 #include <animation/animation.h>
@@ -22,29 +22,33 @@
 #include <iostream>
 namespace {
     using texture_res_t = std::shared_ptr<bimg::ImageContainer>;
+
     roj::GfxPbrMaterial convertMaterial(entt::registry& reg, roj::ModelAsset& model, std::shared_ptr<aiMaterial> aimat) {
-        auto load = [&](aiTextureType type) -> entt::entity{
-            if (aimat->GetTextureCount(type) == 0)
+        // A texture is addressed by (semantic, slot). Most semantics only use slot 0,
+        // but the extension textures below share a semantic and differ by slot.
+        auto load = [&](aiTextureType type, unsigned int slot = 0) -> entt::entity {
+            aiString name;
+            if (aimat->GetTexture(type, slot, &name) != AI_SUCCESS)
                 return entt::null;
 
-            aiString name;
-            aimat->GetTexture(type, 0, &name);
-            
             const auto parentPath = (name.data[0] == '*') ? model.modelPath : model.assetPath;
-            const std::string strkey =  (std::filesystem::path(parentPath) / name.C_Str()).string();
+            const std::string strkey = (std::filesystem::path(parentPath) / name.C_Str()).string();
             const entt::id_type key = entt::hashed_string(strkey.c_str());
 
             auto cached = roj::resourceFind<texture_res_t>(reg, key);
             if (cached != entt::null) return cached;
             return roj::resourceLoad<texture_res_t>(reg, key, std::filesystem::path(model.assetPath) / name.C_Str());
-        };
+            };
 
         roj::GfxPbrMaterial material;
+
+        // ---- core glTF PBR ----
         material.albedo = load(aiTextureType_BASE_COLOR);
         material.normal = load(aiTextureType_NORMALS);
         material.metallicRoughness = load(aiTextureType_GLTF_METALLIC_ROUGHNESS);
         material.emissive = load(aiTextureType_EMISSIVE);
         material.occlusion = load(aiTextureType_LIGHTMAP);
+
         aiColor4D color;
         if (aimat->Get(AI_MATKEY_BASE_COLOR, color) == AI_SUCCESS)
             material.baseColor = { color.r, color.g, color.b, color.a };
@@ -56,26 +60,48 @@ namespace {
         aimat->Get(AI_MATKEY_METALLIC_FACTOR, material.metallicFactor);
         aimat->Get(AI_MATKEY_ROUGHNESS_FACTOR, material.roughnessFactor);
 
+        // These two were declared in the struct but never filled.
+        aimat->Get(AI_MATKEY_GLTF_TEXTURE_SCALE(aiTextureType_NORMALS, 0), material.normalScale);
+        aimat->Get(AI_MATKEY_GLTF_TEXTURE_STRENGTH(aiTextureType_LIGHTMAP, 0), material.occlusionStrength);
+
         aiString alphaMode;
         if (aimat->Get(AI_MATKEY_GLTF_ALPHAMODE, alphaMode) == AI_SUCCESS) {
             std::string_view modeStr(alphaMode.C_Str());
-            roj::GfxAlphaMode mode;
-            if (modeStr == "MASK") 
-                mode = roj::GfxAlphaMode::Mask;
-            else if (modeStr == "BLEND") 
-                mode = roj::GfxAlphaMode::Blend;
-            else
-                mode = roj::GfxAlphaMode::Opaque;
-            material.alphaMode = mode;
+            if (modeStr == "MASK")       material.alphaMode = roj::GfxAlphaMode::Mask;
+            else if (modeStr == "BLEND") material.alphaMode = roj::GfxAlphaMode::Blend;
+            else                         material.alphaMode = roj::GfxAlphaMode::Opaque;
         }
 
-        float alphaCutoff; 
-        if (aimat->Get(AI_MATKEY_GLTF_ALPHACUTOFF, alphaCutoff) == AI_SUCCESS)
-            material.alphaCutoff = alphaCutoff;
-        
+        aimat->Get(AI_MATKEY_GLTF_ALPHACUTOFF, material.alphaCutoff);
+
         bool twoside;
         if (aimat->Get(AI_MATKEY_TWOSIDED, twoside) == AI_SUCCESS)
             material.doubleSided = twoside;
+
+        // ---- KHR_materials_clearcoat ----
+        aimat->Get(AI_MATKEY_CLEARCOAT_FACTOR, material.clearcoatFactor);
+        aimat->Get(AI_MATKEY_CLEARCOAT_ROUGHNESS_FACTOR, material.clearcoatRoughnessFactor);
+        aimat->Get(AI_MATKEY_GLTF_TEXTURE_SCALE(aiTextureType_CLEARCOAT, 2), material.clearcoatNormalScale);
+        material.clearcoat = load(AI_MATKEY_CLEARCOAT_TEXTURE);            // CLEARCOAT, slot 0
+        material.clearcoatRoughness = load(AI_MATKEY_CLEARCOAT_ROUGHNESS_TEXTURE);  // CLEARCOAT, slot 1
+        material.clearcoatNormal = load(AI_MATKEY_CLEARCOAT_NORMAL_TEXTURE);     // CLEARCOAT, slot 2
+
+        // ---- KHR_materials_transmission ----
+        aimat->Get(AI_MATKEY_TRANSMISSION_FACTOR, material.transmissionFactor);
+        material.transmission = load(AI_MATKEY_TRANSMISSION_TEXTURE);               // TRANSMISSION, slot 0
+
+        // ---- KHR_materials_volume ----
+        aimat->Get(AI_MATKEY_VOLUME_THICKNESS_FACTOR, material.thicknessFactor);
+        aimat->Get(AI_MATKEY_VOLUME_ATTENUATION_DISTANCE, material.attenuationDistance);
+        material.thickness = load(AI_MATKEY_VOLUME_THICKNESS_TEXTURE);              // TRANSMISSION, slot 1
+
+        aiColor3D attenuation;
+        if (aimat->Get(AI_MATKEY_VOLUME_ATTENUATION_COLOR, attenuation) == AI_SUCCESS)
+            material.attenuationColor = { attenuation.r, attenuation.g, attenuation.b };
+
+        // ---- KHR_materials_ior ----
+        aimat->Get(AI_MATKEY_REFRACTI, material.ior);
+
         return material;
     }
 

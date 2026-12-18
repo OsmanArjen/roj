@@ -37,14 +37,14 @@ namespace roj {
     };
 
     struct NodePose { glm::vec3 position; glm::quat rotation; glm::vec3 scale; };
-    struct RigJoint { entt::id_type node; glm::mat4 inverseBind; };
+    struct SkinJoint { entt::id_type node; glm::mat4 inverseBind; };
 
 
     struct Rig {
         std::vector<entt::entity> nodes;    // node index  -> entity
         std::vector<std::string> names;     // node index  -> name (same order as `nodes`; may be empty strings)
         std::vector<NodePose> rest;         // node index  -> local pose at instantiation
-        std::vector<RigJoint> joints;       // joint index -> node + inverse bind matrix
+        std::vector<SkinJoint> skinJoints;       // joint index -> node + inverse bind matrix
         std::vector<entt::id_type> parents;
     };
 
@@ -73,7 +73,7 @@ namespace roj {
         std::vector<entt::entity> nodes, 
         std::vector<entt::id_type> parents, 
         std::vector<std::string> names, 
-        std::vector<RigJoint> joints);
+        std::vector<SkinJoint> skinJoints);
     size_t rigFindNode(const Rig& rig, std::string_view name);
     entt::entity animationFindClip(const entt::registry& reg, std::string_view name);
     void animationUpdate(entt::registry& reg, float dt);

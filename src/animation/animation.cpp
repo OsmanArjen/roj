@@ -160,7 +160,7 @@ namespace {
 
 namespace roj {
 
-    Rig makeRig(const entt::registry& reg, std::vector<entt::entity> nodes, std::vector<entt::id_type> parents, std::vector<std::string> names, std::vector<RigJoint> joints) {
+    Rig makeRig(const entt::registry& reg, std::vector<entt::entity> nodes, std::vector<entt::id_type> parents, std::vector<std::string> names, std::vector<SkinJoint> skinJoints) {
         Rig rig;
         rig.rest.reserve(nodes.size());
         for (const entt::entity entity : nodes) {
@@ -170,7 +170,7 @@ namespace roj {
         rig.parents = std::move(parents);
         rig.nodes = std::move(nodes);
         rig.names = std::move(names);
-        rig.joints = std::move(joints);
+        rig.skinJoints = std::move(skinJoints);
         return rig;
     }
     size_t rigFindNode(const Rig& rig, std::string_view name) {
@@ -267,9 +267,9 @@ namespace roj {
 
             const glm::mat4 meshFromWorld = glm::inverse(globalMatrixOf(reg, entity));
 
-            skin.matrices.resize(rig->joints.size());
-            for (size_t j = 0; j < rig->joints.size(); j++) {
-                const RigJoint& joint = rig->joints[j];
+            skin.matrices.resize(rig->skinJoints.size());
+            for (size_t j = 0; j < rig->skinJoints.size(); j++) {
+                const SkinJoint& joint = rig->skinJoints[j];
                 const glm::mat4 jointWorld = globalMatrixOf(reg, rig->nodes[joint.node]);
                 skin.matrices[j] = meshFromWorld * jointWorld * joint.inverseBind;
             }

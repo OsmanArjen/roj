@@ -26,7 +26,7 @@
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/RegisterTypes.h>
 #include <glm/gtc/quaternion.hpp>
-#include <gfx/resource.h>
+#include <gfx/resource/mesh.h>
 #include <entity/transform.h>
 
 namespace roj {

@@ -1,7 +1,7 @@
 /out/
 /.vs/
 
-# libraries: only the small ones that you may edit
+# libraries
 /deps/
 
 /assets/*
@@ -9,3 +9,5 @@
 
 # part of bgfx
 /assets/shaders/shaderc.exe
+bgfx_compute.sh
+bgfx_shader.sh

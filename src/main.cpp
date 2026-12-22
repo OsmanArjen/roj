@@ -1,8 +1,12 @@
+#include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
+#include <string>
+#include <thread>
 
 #include <entt/entity/registry.hpp>
 #include <entt/signal/dispatcher.hpp>
-#include <glm/gtc/type_ptr.hpp>
 
 #include <app/clock.h>
 #include <app/input.h>
@@ -17,12 +21,13 @@
 #include <entity/camera.h>
 #include <entity/transform.h>
 #include <gfx/renderer.h>
-#include <game/game.h>
+#include <workbench/workbench.h>
 namespace fs = std::filesystem;
 
 namespace {
 
-    constexpr const char* kWindowTitle = "Roj Engine";
+    constexpr const char* kWindowTitle = "Roj Workbench";
+    constexpr const char* kDefaultAssetRoot = "C:\\Projects\\roj\\assets\\scene\\map";
     constexpr int         kWindowWidth = 1920;
     constexpr int         kWindowHeight = 1080;
     constexpr float       kFixedHz = 60.0f;
@@ -40,13 +45,37 @@ namespace {
         quit = true;
     }
 
+    // The renderer follows the size of its view, but nothing tells bgfx that the window itself changed.
+    // This belongs next to bgfx::init in gfx/renderer.cpp, and the flags are the ones it uses there.
+    void onWindowResized(const roj::WindowResized& ev) {
+        if (ev.pixelSize.x <= 0 || ev.pixelSize.y <= 0) return;   // minimized
+        bgfx::SwapChain swapChain;
+        swapChain.width = uint32_t(ev.pixelSize.x);
+        swapChain.height = uint32_t(ev.pixelSize.y);
+        bgfx::reset(BGFX_RESET_VSYNC | BGFX_RESET_MAXANISOTROPY, &swapChain);
+    }
+
+    // Value of `--name value` or `--name=value`; empty if the option is absent.
+    std::string argValue(int argc, char** argv, const char* name) {
+        const std::size_t len = std::strlen(name);
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], name) == 0)
+                return i + 1 < argc ? argv[i + 1] : std::string{};
+            if (std::strncmp(argv[i], name, len) == 0 && argv[i][len] == '=')
+                return argv[i] + len + 1;
+        }
+        return {};
+    }
+
 }  // namespace
 
+// Command line: --assets <dir>, the folder with maps/, models/ and textures/. Everything else is in the windows.
 int main(int argc, char** argv) {
     roj::PlatformConfig pconfig;
     pconfig.title = kWindowTitle;
     pconfig.width = kWindowWidth;
     pconfig.height = kWindowHeight;
+    pconfig.mouseCaptured = false;
 
     roj::ClockInit cinit;
     cinit.fixedHz = kFixedHz;
@@ -64,6 +93,7 @@ int main(int argc, char** argv) {
 
     bool quit = false;
     events.sink<roj::QuitRequested>().connect<&onQuitRequested>(quit);
+    events.sink<roj::WindowResized>().connect<&onWindowResized>();
 
     rinit.nwh = native.window;
     rinit.resolution = window.pixelSize;
@@ -73,31 +103,29 @@ int main(int argc, char** argv) {
     }
 
     roj::Clock& clock = registry.ctx().emplace<roj::Clock>();
-    roj::Camera& camera = registry.ctx().emplace<roj::Camera>();
+    registry.ctx().emplace<roj::Camera>();
     roj::clockInit(clock, cinit);
     resourcesInit(registry);
-    game::gameInit(registry, argc, argv);   // also binds the game's controls
+
+    const std::string assets = argValue(argc, argv, "--assets");
+    workbench::Workbench bench;
+    workbench::workbenchInit(bench, registry, assets.empty() ? fs::path(kDefaultAssetRoot) : fs::path(assets));
+
     while (!quit) {
         roj::clockTick(clock);
         roj::platformPollEvents(registry);   // SDL -> InputState + queued events
         events.update();                     // run handlers (platform commands, quit, ...)
         roj::resourcesUpdate(registry, std::chrono::steady_clock::now() + kResourceBudget);
-        game::gameUpdate(registry, clock.dt);
+        workbench::workbenchUpdate(bench, registry);   // opens what you asked for, moves the camera
         roj::animationUpdate(registry, clock.dt);
         roj::Transform::propagate(registry);
         roj::skinUpdate(registry);
 
-        roj::GfxView& view = registry.ctx().get<roj::GfxView>();
-        view.origin = glm::ivec2(0);
-        view.size = window.pixelSize;
-
-        const float aspect = window.pixelSize.y > 0 ? float(window.pixelSize.x) / float(window.pixelSize.y) : 1.0f;
-        roj::cameraViewMatrix(camera, glm::value_ptr(view.view));
-        roj::cameraProjMatrix(camera, aspect, bgfx::getCaps()->homogeneousDepth, glm::value_ptr(view.projection));
-
+        workbench::workbenchDraw(bench, registry);     // the windows, and the GfxView the scene is drawn with
         roj::gfxSubmit(registry);
     }
 
+    workbench::workbenchShutdown(bench, registry);
     roj::gfxShutdown(registry);
     roj::platformShutdown(registry);
     return 0;

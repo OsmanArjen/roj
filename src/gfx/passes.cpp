@@ -3,7 +3,6 @@
 #include <app/log.h>
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
-#include <array>
 #include <cmath>
 
 #include <bx/timer.h>
@@ -21,18 +20,18 @@ namespace roj {
 
         // Texture and buffer stages (bgfx has one set of slots for both). They must match the shaders.
         enum : uint8_t {
-            // material textures
+            // material textures (fs_static_forward.sc)
             kStageAlbedo = 0, kStageNormal = 1, kStageMetalRough = 2, kStageEmissive = 3, kStageOcclusion = 4,
-            // scene-wide lighting and environment
-            kStageLights = 5, kStageClusters = 6, /* 7, 8 free */ kStageShadowAtlas = 9,
-            kStageIrradiance = 10, kStagePrefiltered = 11, kStageSsao = 12,
+            // scene-wide lighting and environment (lights.sh)
+            kStageLights = 5, kStageClusters = 6, kStageShadowAtlas = 7, kStageIrradiance = 8, kStagePrefiltered = 9,
+            kStageSsao = 10,
         };
 
         constexpr uint32_t kClamp = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
         constexpr uint32_t kClampPoint = kClamp | BGFX_SAMPLER_POINT;
         constexpr uint32_t kShadowSampler = kClamp | BGFX_SAMPLER_COMPARE_LEQUAL;
 
-        // Premultiplied alpha over the HDR scene, no depth writes: transparent and transmissive surfaces.
+        // Premultiplied alpha over the HDR scene, no depth writes: transparent surfaces.
         constexpr uint64_t kStatePremultiplied =
             BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_ONE, BGFX_STATE_BLEND_INV_SRC_ALPHA);
 
@@ -73,6 +72,8 @@ namespace roj {
             setVec4(r.uniforms.u_postParams, { caps->originBottomLeft ? -1.0f : 1.0f, caps->homogeneousDepth ? 1.0f : 0.0f, flag, 0.0f });
         }
 
+        bgfx::TextureHandle orWhite(const GfxResources& r, bgfx::TextureHandle t) { return bgfx::isValid(t) ? t : r.fallback.white; }
+
     } // anonymous namespace
 
     // =================================================================================================================
@@ -99,9 +100,9 @@ namespace roj {
             d.layers = visibility ? visibility->layers : kGfxLayerWorld;
             d.castShadows = visibility ? visibility->castShadows : true;
             d.viewModel = reg.try_get<GfxViewModel>(entity);
-            d.model = global;
+            d.model = d.world = global;
             d.sphere = glm::vec4(0, 0, 0, -1);
-            if (!d.skin)
+            if (!d.skin)   // a skinned mesh moves away from its bind-pose bounds, so it is never culled
                 if (const GfxBounds* b = reg.try_get<GfxBounds>(instance.id)) {
                     const float s = std::max({ glm::length(glm::vec3(d.model[0])), glm::length(glm::vec3(d.model[1])),
                                                glm::length(glm::vec3(d.model[2])) });
@@ -114,7 +115,7 @@ namespace roj {
     void gfxPlaceViewModels(const GfxView& camera, std::vector<GfxDrawable>& all) {
         for (GfxDrawable& d : all) {
             if (!d.viewModel) continue;
-            d.model = gfxViewModelMatrix(camera, *d.viewModel) * d.model;
+            d.model = gfxViewModelMatrix(camera, *d.viewModel) * d.world;   // drawn squashed, still lit through `world`
             d.sphere.w = -1.0f;       // never culled
             d.castShadows = false;    // a shrunken mesh would cast a wrong shadow
         }
@@ -142,8 +143,10 @@ namespace roj {
     // =================================================================================================================
     namespace {
 
+        // u_model[0] places the vertices, u_model[1] orients the tangent frame (see vs_static_forward.sc).
         void drawMesh(const GfxUniforms& u, const GfxDrawable& d) {
-            bgfx::setTransform(glm::value_ptr(d.model));
+            const glm::mat4 transforms[2] = { d.model, d.world };
+            bgfx::setTransform(glm::value_ptr(transforms[0]), 2);
             bgfx::setVertexBuffer(0, bgfx::VertexBufferHandle{ d.mesh->vbh });
             bgfx::setIndexBuffer(bgfx::IndexBufferHandle{ d.mesh->ibh });
             if (d.skin) {
@@ -155,20 +158,20 @@ namespace roj {
         // The parts of the material that decide alpha-test coverage; shared by the forward and the masked depth draws.
         void bindAlphaInputs(entt::registry& reg, const GfxResources& r, const GfxPbrMaterial& m) {
             const GfxUniforms& u = r.uniforms;
-            bgfx::setTexture(kStageAlbedo, u.u_albedo, internal::resolveTexture(reg, m.albedo, r.fallback.albedo));
+            bgfx::setTexture(kStageAlbedo, u.u_albedo, internal::resolveTexture(reg, m.albedo, r.fallback.white));
             setVec4(u.u_baseColorFactor, m.baseColor);
             setVec4(u.u_alphaParams, { m.alphaCutoff, float(m.alphaMode), m.doubleSided ? 1.0f : 0.0f, 0.0f });
         }
 
         void bindMaterial(entt::registry& reg, const GfxResources& r, const GfxPbrMaterial& m) {
             const GfxUniforms& u = r.uniforms;
-            const GfxFallbackTextures& fb = r.fallback;
+            const bgfx::TextureHandle white = r.fallback.white;
             bindAlphaInputs(reg, r, m);
-            bgfx::setTexture(kStageNormal, u.u_normal, internal::resolveTexture(reg, m.normal, fb.normal));
-            bgfx::setTexture(kStageMetalRough, u.u_metallicroughness, internal::resolveTexture(reg, m.metallicRoughness, fb.metalRough));
-            bgfx::setTexture(kStageEmissive, u.u_emissive, internal::resolveTexture(reg, m.emissive, fb.emissive));
-            bgfx::setTexture(kStageOcclusion, u.u_occlusion, internal::resolveTexture(reg, m.occlusion, fb.occlusion));
-            bgfx::setUniform(u.u_emissiveFactor, glm::value_ptr(m.emissiveFactor));
+            bgfx::setTexture(kStageNormal, u.u_normal, internal::resolveTexture(reg, m.normal, r.fallback.normal));
+            bgfx::setTexture(kStageMetalRough, u.u_metallicroughness, internal::resolveTexture(reg, m.metallicRoughness, white));
+            bgfx::setTexture(kStageEmissive, u.u_emissive, internal::resolveTexture(reg, m.emissive, white));
+            bgfx::setTexture(kStageOcclusion, u.u_occlusion, internal::resolveTexture(reg, m.occlusion, white));
+            setVec4(u.u_emissiveFactor, glm::vec4(m.emissiveFactor, 0.0f));
             setVec4(u.u_materialParams, { m.metallicFactor, m.roughnessFactor, m.normalScale, m.occlusionStrength });
         }
 
@@ -180,7 +183,7 @@ namespace roj {
             bgfx::setTexture(kStageShadowAtlas, u.s_shadowAtlas, l.shadowAtlas, kShadowSampler);
             bgfx::setTexture(kStageIrradiance, u.s_irradiance, in.environment.irradiance);
             bgfx::setTexture(kStagePrefiltered, u.s_prefiltered, in.environment.prefiltered);
-            bgfx::setTexture(kStageSsao, u.s_ssao, bgfx::isValid(in.ssao) ? in.ssao : r.fallback.occlusion);
+            bgfx::setTexture(kStageSsao, u.s_ssao, orWhite(r, in.ssao));
             setVec4(u.u_camPos, l.frame.camPos);
             setVec4(u.u_lightParams, l.frame.lightParams);
             setVec4(u.u_clusterDim, l.frame.clusterDim);
@@ -207,7 +210,7 @@ namespace roj {
     // =================================================================================================================
 
     // depth only: each shadow view renders the casters into its atlas tile, and the camera's prepass fills the
-    // depth buffer the main passes then test against
+    // depth buffer the main passes then test against. Masked materials are cut out here, once, for the whole frame.
     void gfxPassDepth(entt::registry& reg, const GfxResources& r, const GfxView& view,
         const GfxDrawList& list, bgfx::ViewId id, const char* name) {
         beginView(id, name, view, BGFX_CLEAR_DEPTH);
@@ -265,7 +268,7 @@ namespace roj {
             setVec4(u.u_blurDir, step);
             setPost(r);
             fullscreen(r, id, r.programs.ssaoBlur);
-        };
+            };
         const glm::vec2 texel = 1.0f / glm::vec2(ao.size);
         blur(bgfx::ViewId(firstId + 1), "ssao blur h", ao.tex, scratch, { texel.x, 0.0f, 0.0f, 0.0f });
         blur(bgfx::ViewId(firstId + 2), "ssao blur v", scratch.tex, ao, { 0.0f, texel.y, 0.0f, 0.0f });
@@ -284,7 +287,7 @@ namespace roj {
         bgfx::TextureHandle environmentCube, bgfx::ViewId id) {
         beginView(id, "sky", view);
         bgfx::setTexture(0, r.uniforms.s_cube, environmentCube);
-        setVec4(r.uniforms.u_skyParams, { s.intensity, s.blurMip, 0.0f, 0.0f });
+        setVec4(r.uniforms.u_skyParams, { s.intensity, std::clamp(s.blurMip, 0.0f, float(kGfxEnvMips - 1)), 0.0f, 0.0f });   // only these mips are baked
         fullscreen(r, id, r.programs.sky, BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LEQUAL);
     }
 
@@ -296,7 +299,7 @@ namespace roj {
         drawForward(reg, r, in, blend, id, kStatePremultiplied);
     }
 
-    // auto exposure: one pixel, blended towards this frame's measurement
+    // auto exposure: one pixel, blended towards this frame's measurement (in EV)
     void gfxPassAutoExposure(const GfxResources& r, const GfxExposureSettings& s, bgfx::TextureHandle hdr,
         GfxExposure& exposure, bgfx::ViewId id) {
         const int64_t now = bx::getHPCounter();
@@ -318,17 +321,17 @@ namespace roj {
         bgfx::ViewId id = firstId;   // one bgfx view per filter step
         auto filter = [&](const char* name, bgfx::ProgramHandle program, bgfx::TextureHandle src, glm::ivec2 srcSize,
             const GfxColorTarget& dst, const glm::vec4& params, uint64_t state) {
-            beginView(id, name, dst);
-            bgfx::setTexture(0, r.uniforms.s_input, src, kClamp);
-            setVec4(r.uniforms.u_bloomTexel, { 1.0f / float(srcSize.x), 1.0f / float(srcSize.y), 0.0f, 0.0f });
-            setVec4(r.uniforms.u_bloomParams, params);
-            fullscreen(r, id++, program, state);
-        };
+                beginView(id, name, dst);
+                bgfx::setTexture(0, r.uniforms.s_input, src, kClamp);
+                setVec4(r.uniforms.u_bloomTexel, { 1.0f / float(srcSize.x), 1.0f / float(srcSize.y), 0.0f, 0.0f });
+                setVec4(r.uniforms.u_bloomParams, params);
+                fullscreen(r, id++, program, state);
+            };
 
         const int count = int(kGfxBloomLevels);
         for (int i = 0; i < count; ++i)
             filter("bloom down", r.programs.bloomDown, i == 0 ? hdr : levels[i - 1].tex, i == 0 ? hdrSize : levels[i - 1].size,
-                levels[i], { s.threshold, s.knee, i == 0 ? 1.0f : 0.0f, s.radius }, BGFX_STATE_WRITE_RGB);
+                levels[i], { s.threshold, s.knee, i == 0 ? 1.0f : 0.0f, 0.0f }, BGFX_STATE_WRITE_RGB);
 
         for (int i = count - 2; i >= 0; --i)
             filter("bloom up", r.programs.bloomUp, levels[i + 1].tex, levels[i + 1].size,
@@ -339,12 +342,11 @@ namespace roj {
     void gfxPassTonemap(const GfxResources& r, const GfxTonemapSettings& s, const GfxTonemapInputs& in,
         const GfxColorTarget& out, bgfx::ViewId id) {
         const bool hasBloom = bgfx::isValid(in.bloom), hasExposure = bgfx::isValid(in.exposure);
-        const bgfx::TextureHandle white = r.fallback.occlusion;
 
         beginView(id, "tonemap", out);
         bgfx::setTexture(0, r.uniforms.s_input, in.hdr, kClamp);
-        bgfx::setTexture(1, r.uniforms.s_input1, hasBloom ? in.bloom : white, kClamp);
-        bgfx::setTexture(2, r.uniforms.s_input2, hasExposure ? in.exposure : white, kClampPoint);
+        bgfx::setTexture(1, r.uniforms.s_input1, orWhite(r, in.bloom), kClamp);
+        bgfx::setTexture(2, r.uniforms.s_input2, orWhite(r, in.exposure), kClampPoint);
         setVec4(r.uniforms.u_tonemapParams,
             { s.exposure, hasBloom ? in.bloomIntensity : 0.0f, hasExposure ? 1.0f : 0.0f, s.exposureCompensation });
         setVec4(r.uniforms.u_gradeParams, { s.contrast, s.saturation, s.vignette, float(s.tonemapper) });

@@ -1,144 +1,177 @@
 #pragma once
-
-#include <cstddef>
 #include <cstdint>
-#include <initializer_list>
-#include <limits>
+#include <cstring>
+#include <span>
+#include <type_traits>
+#include <string>
 #include <utility>
 #include <vector>
+#include <glm/mat4x4.hpp>
+#include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
+#include <glm/gtc/quaternion.hpp>
 
-#include <entt/container/dense_map.hpp>
 #include <entt/core/fwd.hpp>
+#include <entt/core/hashed_string.hpp>
 #include <entt/entity/entity.hpp>
-#include <entt/graph/adjacency_matrix.hpp>
+#include <entt/entity/fwd.hpp>
+#include <entt/container/dense_map.hpp>
 
-enum class AnimationNodeType : std::uint8_t {Blend, Add, Clip};
+#include "pose.h"
+namespace roj {
 
-struct AnimationGraphNode {
-    AnimationNodeType type = AnimationNodeType::Blend;
-    entt::entity clip = entt::null;
-    std::uint64_t mask = 0;
-    float weight = 1.0f;
-};
+    struct AnimationGraph {
+        struct Builder;
+        struct Instance;
+        struct NodeData {
+            enum Type : uint8_t {
+                Clip, BlendSpace
+            } type;
 
-struct AnimationGraph {
-    static constexpr entt::id_type maxMaskGroups = 64;
+            uint32_t index;
+            uint32_t slot;
+            std::pair<uint32_t, uint32_t> inputRange;
+        };
 
-    entt::id_type root = 0;
+        // A pin is a slot of 32-bit words in defaultPinValues, holding one value. A named pin can be set by
+        // the game; an unnamed one is a constant. Nodes only know offsets, so they never ask which it is.
+        enum class ValueType : uint8_t {
+            Float, Vec2, Vec3, Vec4, Quat
+        };
 
-    entt::dense_map<entt::id_type, std::uint64_t> maskGroups;
+        // Where a node reads a value of type T. T only lets the compiler catch a value of the wrong type.
+        template<typename T>
+        struct Value {
+            uint32_t offset = 0;
+        };
 
-    AnimationGraph();
+        // What setPin needs to find a named pin, and check its type.
+        struct PinInfo {
+            uint32_t offset;
+            ValueType type;
+        };
 
-    static std::pair<AnimationGraph, entt::id_type> fromClip(entt::entity clip);
+        struct ClipNode {
+            Value<float> rate;
+            entt::entity clip;
+            bool loop;
+        };
 
-    template<typename Range>
-    static std::pair<AnimationGraph, std::vector<entt::id_type>> fromClips(const Range& clips);
+        struct BlendNode {
+            Value<glm::vec2> point;
+            float smoothing;
+        };
 
-    static std::pair<AnimationGraph, std::vector<entt::id_type>>
-        fromClips(std::initializer_list<entt::entity> clips);
+        uint32_t version = 0;
+        std::vector<NodeData> nodes;
+        std::vector<ClipNode> clips;
+        std::vector<BlendNode> blends;
+        std::vector<float> defaultPinValues;                    // what instance.pinValues starts as: every pin, named or not
+        entt::dense_map<entt::id_type, PinInfo> namedPins;      // only the pins the game can set
+        std::vector<uint32_t> inputs;
+        std::vector<glm::vec2> inputBlendPoints;
 
-    entt::id_type emplaceClip(entt::entity clip, float weight, entt::id_type parent);
-    entt::id_type emplaceClip(entt::entity clip, std::uint64_t mask, float weight, entt::id_type parent);
+        std::vector<uint32_t> order;
+        uint32_t slotCount = 0;
 
-    template<typename Range>
-    std::vector<entt::id_type> insertClips(const Range& clips, float weight, entt::id_type parent);
+    };
 
-    std::vector<entt::id_type> insertClips(std::initializer_list<entt::entity> clips, float weight,
-        entt::id_type parent);
+    // Collects nodes from the clips up; animBuilderBuild turns them into a graph. A node can only read
+    // nodes that were added before it, so there can't be a cycle.
+    struct AnimationGraph::Builder {
+        struct Input {
+            uint32_t node;
+            glm::vec2 point;    // where it sits in the blend space
+        };
 
-    entt::id_type emplaceBlend(float weight, entt::id_type parent);
-    entt::id_type emplaceBlend(std::uint64_t mask, float weight, entt::id_type parent);
-    entt::id_type emplaceAdditiveBlend(float weight, entt::id_type parent);
+        AnimationGraph graph;   // complete except for order, slots and version
+        std::string error;      // the first mistake; empty = none so far
+    };
 
-    entt::id_type emplace(const AnimationGraphNode& node);
+    struct AnimationGraph::Instance {
+        struct NodeData {
+            float weight = 0.0f;
+            float time = 0.0f;
+        };
 
-    bool insert(entt::id_type from, entt::id_type to);
-    bool erase(entt::id_type from, entt::id_type to);
+		entt::entity graph = entt::null;
+        std::vector<float> pinValues;   // same layout as graph.defaultPinValues
+        std::vector<NodeData> nodes;
+        std::vector<float> inputWeights;
+        detail::PoseBuffer poses;
 
-    [[nodiscard]] bool contains(entt::id_type from, entt::id_type to) const;
+        uint32_t version = 0;
+        uint32_t frame = 0;
+        std::vector<std::uint32_t> scratchSlots;
+        std::vector<float> scratchWeights;
 
-    template<typename Func>
-    void eachChild(entt::id_type node, Func&& func) const;
+    };
 
-    template<typename Func>
-    void eachParent(entt::id_type node, Func&& func) const;
+    namespace detail {
+        template <typename T>
+        constexpr AnimationGraph::ValueType valueType() {
+            using Type = AnimationGraph::ValueType;
+            if constexpr (std::is_same_v<T, float>) return Type::Float;
+            else if constexpr (std::is_same_v<T, glm::vec2>) return Type::Vec2;
+            else if constexpr (std::is_same_v<T, glm::vec3>) return Type::Vec3;
+            else if constexpr (std::is_same_v<T, glm::vec4>) return Type::Vec4;
+            else {
+                static_assert(std::is_same_v<T, glm::quat>, "not a pin type");
+                return Type::Quat;
+            }
+        }
 
-    [[nodiscard]] entt::id_type size() const;
-
-    [[nodiscard]] bool contains(entt::id_type node) const;
-
-    [[nodiscard]] AnimationGraphNode* tryGet(entt::id_type node);
-
-    [[nodiscard]] const AnimationGraphNode* tryGet(entt::id_type node) const;
-
-    bool insertMaskGroup(entt::id_type target, entt::id_type maskGroup);
-
-    [[nodiscard]] std::uint64_t targetMask(entt::id_type target) const;
-
-private:
-    entt::id_type emplaceChild(const AnimationGraphNode& node, entt::id_type parent);
-
-    [[nodiscard]] bool reaches(entt::id_type source, entt::id_type target) const;
-
-    std::vector<AnimationGraphNode> nodes_;
-    entt::adjacency_matrix<entt::directed_tag> edges_;
-};
-
-template<typename Range>
-std::pair<AnimationGraph, std::vector<entt::id_type>> AnimationGraph::fromClips(const Range& clips) {
-    AnimationGraph graph;
-    auto indices = graph.insertClips(clips, 1.0f, graph.root);
-    return { std::move(graph), std::move(indices) };
-}
-
-template<typename Range>
-std::vector<entt::id_type> AnimationGraph::insertClips(const Range& clips, float weight,
-    entt::id_type parent) {
-    std::vector<entt::id_type> indices;
-    for (const entt::entity clip : clips) {
-        indices.push_back(emplaceClip(clip, weight, parent));
+        // What a node reads at `value`.
+        template <typename T>
+        T readValue(const AnimationGraph::Instance& instance, AnimationGraph::Value<T> value) {
+            T out;
+            std::memcpy(&out, instance.pinValues.data() + value.offset, sizeof(T));
+            return out;
+        }
     }
-    return indices;
-}
 
-inline bool AnimationGraph::contains(entt::id_type from, entt::id_type to) const {
-    return contains(from) && contains(to) && edges_.contains(from, to);
-}
+    // A named pin, which the game sets by id. `value` is what every instance starts with.
+    AnimationGraph::Value<float> animBuilderAddPin(AnimationGraph::Builder& builder, entt::id_type pinId, const float& value);
+    AnimationGraph::Value<glm::quat> animBuilderAddPin(AnimationGraph::Builder& builder, entt::id_type pinId, const glm::quat& value);
+    AnimationGraph::Value<glm::vec2> animBuilderAddPin(AnimationGraph::Builder& builder, entt::id_type pinId, const glm::vec2& value);
+    AnimationGraph::Value<glm::vec3> animBuilderAddPin(AnimationGraph::Builder& builder, entt::id_type pinId, const glm::vec3& value);
+    AnimationGraph::Value<glm::vec4> animBuilderAddPin(AnimationGraph::Builder& builder, entt::id_type pinId, const glm::vec4& value);
 
-template<typename Func>
-void AnimationGraph::eachChild(entt::id_type node, Func&& func) const {
-    if (!contains(node)) return;
-    for (const auto& edge : edges_.out_edges(node)) {
-        func(static_cast<entt::id_type>(edge.second));
-    }
-}
+    // An unnamed pin: a value that never changes.
+    AnimationGraph::Value<float> animBuilderAddConstant(AnimationGraph::Builder& builder, const float& value);
+    AnimationGraph::Value<glm::quat> animBuilderAddConstant(AnimationGraph::Builder& builder, const glm::quat& value);
+    AnimationGraph::Value<glm::vec2> animBuilderAddConstant(AnimationGraph::Builder& builder, const glm::vec2& value);
+    AnimationGraph::Value<glm::vec3> animBuilderAddConstant(AnimationGraph::Builder& builder, const glm::vec3& value);
+    AnimationGraph::Value<glm::vec4> animBuilderAddConstant(AnimationGraph::Builder& builder, const glm::vec4& value);
 
-template<typename Func>
-void AnimationGraph::eachParent(entt::id_type node, Func&& func) const {
-    if (!contains(node)) return;
-    for (const auto& edge : edges_.in_edges(node)) {
-        func(static_cast<entt::id_type>(edge.first));
-    }
-}
+    // All three return the new node's index. The second plays at rate 1.
+    uint32_t animBuilderAddClip(AnimationGraph::Builder& builder, entt::entity clip,
+        AnimationGraph::Value<float> rate, bool loop = true);
+    uint32_t animBuilderAddClip(AnimationGraph::Builder& builder, entt::entity clip, bool loop = true);
+    uint32_t animBuilderAddBlend(AnimationGraph::Builder& builder, AnimationGraph::Value<glm::vec2> point,
+        const std::vector<AnimationGraph::Builder::Input>& inputs, float smoothing = 0.0f);
 
-inline entt::id_type AnimationGraph::size() const {
-    return static_cast<entt::id_type>(nodes_.size());
-}
+    // Writes the graph that ends in `root`. On a mistake it returns false, says why in builder.error and
+    // leaves `graph` alone.
+    bool animBuilderBuild(AnimationGraph::Builder& builder, uint32_t root, AnimationGraph& graph);
 
-inline bool AnimationGraph::contains(entt::id_type node) const {
-    return node < nodes_.size();
-}
+    // Sizes the instance for the graph and puts every pin at its starting value.
+    void animInstanceReset(AnimationGraph::Instance& instance, const AnimationGraph& graph);
 
-inline AnimationGraphNode* AnimationGraph::tryGet(entt::id_type node) {
-    return contains(node) ? &nodes_[node] : nullptr;
-}
+    // By id, in the instance's graph. False, and nothing changed, if the graph has no named pin with that id
+    // and type.
+    bool animInstanceSetPin(const AnimationGraph& graph, AnimationGraph::Instance& instance, entt::id_type pinId, const float& value);
+    bool animInstanceSetPin(const AnimationGraph& graph, AnimationGraph::Instance& instance, entt::id_type pinId, const glm::quat& value);
+    bool animInstanceSetPin(const AnimationGraph& graph, AnimationGraph::Instance& instance, entt::id_type pinId, const glm::vec2& value);
+    bool animInstanceSetPin(const AnimationGraph& graph, AnimationGraph::Instance& instance, entt::id_type pinId, const glm::vec3& value);
+    bool animInstanceSetPin(const AnimationGraph& graph, AnimationGraph::Instance& instance, entt::id_type pinId, const glm::vec4& value);
 
-inline const AnimationGraphNode* AnimationGraph::tryGet(entt::id_type node) const {
-    return contains(node) ? &nodes_[node] : nullptr;
-}
+    bool animInstanceGetPin(const AnimationGraph& graph, const AnimationGraph::Instance& instance, entt::id_type pinId, float& out);
+    bool animInstanceGetPin(const AnimationGraph& graph, const AnimationGraph::Instance& instance, entt::id_type pinId, glm::quat& out);
+    bool animInstanceGetPin(const AnimationGraph& graph, const AnimationGraph::Instance& instance, entt::id_type pinId, glm::vec2& out);
+    bool animInstanceGetPin(const AnimationGraph& graph, const AnimationGraph::Instance& instance, entt::id_type pinId, glm::vec3& out);
+    bool animInstanceGetPin(const AnimationGraph& graph, const AnimationGraph::Instance& instance, entt::id_type pinId, glm::vec4& out);
 
-inline std::uint64_t AnimationGraph::targetMask(entt::id_type target) const {
-    const auto it = maskGroups.find(target);
-    return it == maskGroups.cend() ? std::uint64_t{ 0 } : it->second;
+    void animInstanceAdvance(entt::registry& reg, const AnimationGraph& graph, AnimationGraph::Instance& instance, float deltaTime);
+    void animInstanceEvaluate(entt::registry& reg, const AnimationGraph& graph, AnimationGraph::Instance& instance, const Rig& rig);
 }

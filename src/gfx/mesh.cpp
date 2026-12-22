@@ -1,9 +1,11 @@
 #include <gfx/resource/mesh.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include <bgfx/bgfx.h>
+#include <glm/glm.hpp>
 
 #include <entt/entity/registry.hpp>
 
@@ -26,10 +28,8 @@ namespace roj {
             case GfxVertexFormat::Uint16: *out = T::Uint16; return true;
             case GfxVertexFormat::Int32:  *out = T::Int32;  return true;
             case GfxVertexFormat::Uint32: *out = T::Uint32; return true;
-            default:
-                return false;   
+            default:                      return false;
             }
-            return false;
         }
 
         bool toBgfxAttrib(GfxVertexSemantic s, bgfx::Attrib::Enum* out) {
@@ -53,8 +53,7 @@ namespace roj {
             case GfxVertexSemantic::TexCoord5: *out = A::TexCoord5; return true;
             case GfxVertexSemantic::TexCoord6: *out = A::TexCoord6; return true;
             case GfxVertexSemantic::TexCoord7: *out = A::TexCoord7; return true;
-            default:
-                return false;   
+            default:                           return false;
             }
         }
 
@@ -85,12 +84,34 @@ namespace roj {
             return true;
         }
 
+        // Bounding sphere around the AABB's centre. Only float positions are read; anything else stays unbounded.
+        bool computeBounds(const GfxMeshData& data, const bgfx::VertexLayout& layout, GfxBounds* out) {
+            const auto position = std::find_if(data.layout.begin(), data.layout.end(),
+                [](const GfxVertexAttribute& a) { return a.type == GfxVertexSemantic::Position; });
+            if (position == data.layout.end() || position->format != GfxVertexFormat::Float || position->component < 3)
+                return false;
+
+            const uint32_t stride = layout.getStride();
+            const size_t   count = data.vertices.size() / stride;
+            const std::byte* base = data.vertices.data() + layout.getOffset(bgfx::Attrib::Position);
+            auto at = [&](size_t i) { glm::vec3 p; std::memcpy(&p, base + i * stride, sizeof(p)); return p; };
+
+            glm::vec3 lo(at(0)), hi(lo);
+            for (size_t i = 1; i < count; ++i) { const glm::vec3 p = at(i); lo = glm::min(lo, p); hi = glm::max(hi, p); }
+
+            out->center = 0.5f * (lo + hi);
+            float r2 = 0.0f;
+            for (size_t i = 0; i < count; ++i) { const glm::vec3 d = at(i) - out->center; r2 = std::max(r2, glm::dot(d, d)); }
+            out->radius = std::sqrt(r2);
+            return true;
+        }
+
         void freeMesh(entt::registry& reg, entt::entity id) {
+            reg.remove<GfxBounds>(id);
             const GfxMeshHandle* h = reg.try_get<GfxMeshHandle>(id);
             if (!h) return;
             if (bgfx::isValid(bgfx::VertexBufferHandle{ h->vbh }))
                 bgfx::destroy(bgfx::VertexBufferHandle{ h->vbh });
-
             if (bgfx::isValid(bgfx::IndexBufferHandle{ h->ibh }))
                 bgfx::destroy(bgfx::IndexBufferHandle{ h->ibh });
             reg.remove<GfxMeshHandle>(id);   // never leave a dangling handle behind
@@ -150,13 +171,16 @@ namespace roj {
             const bgfx::VertexBufferHandle vbh = bgfx::createVertexBuffer(vmem, layout);
             const bgfx::IndexBufferHandle  ibh = bgfx::createIndexBuffer(imem, indexFlags);
             if (!bgfx::isValid(vbh) || !bgfx::isValid(ibh)) {
-				bgfx::destroy(vbh);
-				bgfx::destroy(ibh);
+                if (bgfx::isValid(vbh)) bgfx::destroy(vbh);
+                if (bgfx::isValid(ibh)) bgfx::destroy(ibh);
                 logWrite(LogError, "Mesh (entity %u): bgfx buffer creation failed", eid);
                 return;
             }
 
             reg.emplace_or_replace<GfxMeshHandle>(id, GfxMeshHandle{ vbh.idx, ibh.idx });
+            GfxBounds bounds;
+            if (computeBounds(data, layout, &bounds))
+                reg.emplace_or_replace<GfxBounds>(id, bounds);
         }
 
     } // anonymous namespace

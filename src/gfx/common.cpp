@@ -95,7 +95,7 @@ namespace roj {
         if (!readFile(path, &bytes, 1, &size))
             return bgfx::ShaderHandle{ bgfx::kInvalidHandle };
 
-        bgfx::ShaderHandle handle = bgfx::createShader(bgfx::copy(bytes.data(), size + 1));
+        const bgfx::ShaderHandle handle = bgfx::createShader(bgfx::copy(bytes.data(), size + 1));
         if (!bgfx::isValid(handle)) {
             logWrite(LogError, "bgfx rejected shader: %s", path);
             return bgfx::ShaderHandle{ bgfx::kInvalidHandle };
@@ -108,8 +108,7 @@ namespace roj {
         bgfx::ShaderHandle vsh = gfxLoadShader(vsPath);
         bgfx::ShaderHandle fsh = fsPath ? gfxLoadShader(fsPath) : bgfx::ShaderHandle{ bgfx::kInvalidHandle };   // depth-only programs have no fragment stage
         if (!bgfx::isValid(vsh) || (fsPath && !bgfx::isValid(fsh))) {
-            if (bgfx::isValid(vsh)) bgfx::destroy(vsh);
-            if (bgfx::isValid(fsh)) bgfx::destroy(fsh);
+            gfxReleaseAll(vsh, fsh);
             return bgfx::ProgramHandle{ bgfx::kInvalidHandle };
         }
         return bgfx::createProgram(vsh, fsh, true);
@@ -160,7 +159,7 @@ namespace roj {
         t.ldr = gfxCreateColorTarget(size, TF::RGBA8);
 
         bool ok = bgfx::isValid(t.hdrFb) && bgfx::isValid(t.depthFb)
-               && gfxIsValid(t.ao) && gfxIsValid(t.aoScratch) && gfxIsValid(t.ldr);
+            && gfxIsValid(t.ao) && gfxIsValid(t.aoScratch) && gfxIsValid(t.ldr);
         for (const GfxColorTarget& level : t.bloom) ok = ok && gfxIsValid(level);
         if (!ok) gfxDestroyTargets(t);
         return ok;
@@ -183,7 +182,7 @@ namespace roj {
             const bgfx::Caps* caps = bgfx::getCaps();
             struct FsVertex { float x, y, z, u, v; };
             const float v0 = caps->originBottomLeft ? 0.0f : 1.0f, v1 = caps->originBottomLeft ? 2.0f : -1.0f;
-            const FsVertex tri[3] = { { -1, -1, 0, 0, v0 }, { 3, -1, 0, 2, v0 }, { -1, 3, 0, 0, v1 } };
+            const FsVertex tri[3] = { { -1, -1, 0, 0, v0 },{ 3, -1, 0, 2, v0 },{ -1, 3, 0, 0, v1 } };
             bgfx::VertexLayout layout;
             layout.begin().add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float)
                 .add(bgfx::Attrib::TexCoord0, 2, bgfx::AttribType::Float).end();
@@ -198,17 +197,15 @@ namespace roj {
         GFX_PROGRAMS(X)
 #undef X
 #define X(name, type, count) r.uniforms.name = bgfx::createUniform(#name, bgfx::UniformType::type, count);
-        GFX_UNIFORMS(X)
+            GFX_UNIFORMS(X)
 #undef X
-        GfxFallbackTextures& f = r.fallback;
-        f.albedo = internal::gfxCreateSolidTexture(255, 255, 255, 255);
-        f.normal = internal::gfxCreateSolidTexture(128, 128, 255, 255);
-        f.metalRough = internal::gfxCreateSolidTexture(255, 255, 0, 255);
-        f.emissive = internal::gfxCreateSolidTexture(255, 255, 255, 255);
-        f.occlusion = internal::gfxCreateSolidTexture(255, 255, 255, 255);
+            // White stands for every missing texture except the normal map: with no texture, a material's factor is used
+            // as is (glTF), and occlusion / ssao / bloom do nothing.
+            r.fallback.white = internal::gfxCreateSolidTexture(255, 255, 255, 255);
+        r.fallback.normal = internal::gfxCreateSolidTexture(128, 128, 255, 255);
 
         r.triangle = createFullscreenTriangle();
-        return ok;
+        return ok && bgfx::isValid(r.triangle);
     }
 
     void gfxDestroyResources(GfxResources& r) {
@@ -216,41 +213,9 @@ namespace roj {
         GFX_PROGRAMS(X)
 #undef X
 #define X(name, type, count) gfxRelease(r.uniforms.name);
-        GFX_UNIFORMS(X)
+            GFX_UNIFORMS(X)
 #undef X
-        GfxFallbackTextures& f = r.fallback;
-        gfxReleaseAll(f.albedo, f.normal, f.metalRough, f.emissive, f.occlusion, r.triangle);
-    }
-
-    // Used by the environment bake.
-    void gfxCreateFullscreenUniforms(GfxFullscreenUniforms& u) {
-        using UT = bgfx::UniformType;
-        u.input = bgfx::createUniform("s_input", UT::Sampler);
-        u.input1 = bgfx::createUniform("s_input1", UT::Sampler);
-        u.input2 = bgfx::createUniform("s_input2", UT::Sampler);
-        u.common = bgfx::createUniform("u_postParams", UT::Vec4);
-    }
-    void gfxDestroyFullscreenUniforms(GfxFullscreenUniforms& u) { gfxReleaseAll(u.input, u.input1, u.input2, u.common); }
-
-    // =================================================================================================================
-    // Lighting and environment
-    // =================================================================================================================
-    void gfxCreateLighting(GfxLighting& l, uint16_t shadowAtlasSize) {
-        using TF = bgfx::TextureFormat;
-
-        // one depth atlas shared by every shadow view
-        l.shadowAtlas = bgfx::createTexture2D(shadowAtlasSize, shadowAtlasSize, false, 1, TF::D32F,
-            BGFX_TEXTURE_RT | BGFX_SAMPLER_COMPARE_LEQUAL | BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
-        l.shadowFb = bgfx::createFrameBuffer(1, &l.shadowAtlas, false);
-    }
-
-    void gfxDestroyLighting(GfxLighting& l) {
-        gfxReleaseAll(l.shadowFb, l.shadowAtlas);
-        l.shadowViews.clear();
-    }
-
-    void gfxDestroyEnvironment(GfxEnvironment& e) {
-        gfxReleaseAll(e.source, e.irradiance, e.prefiltered);
+            gfxReleaseAll(r.fallback.white, r.fallback.normal, r.triangle);
     }
 
 } // namespace roj

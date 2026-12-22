@@ -4,7 +4,6 @@
 
 #include <bimg/bimg.h>
 #include <entt/entity/registry.hpp>
-#include <gfx/light.h>
 #include "internal/texture_impl.h"   // internal: image / texture registry hooks
 
 // The composition root: owns the renderer's context variables and wires the passes together.
@@ -24,16 +23,11 @@ namespace roj {
             ctx.emplace<GfxResources>();
             ctx.emplace<GfxTargets>();          // created on first gfxSubmit, at the view's size
             ctx.emplace<GfxExposure>();
-            ctx.emplace<GfxEnvBakeContext>();
 
-            GfxResources& resources = ctx.get<GfxResources>();
             GfxExposure& exposure = ctx.get<GfxExposure>();
-
-            bool ok = gfxCreateResources(resources, shaderRoot);
-            ok = gfxCreateEnvBakeContext(ctx.get<GfxEnvBakeContext>(), shaderRoot, resources.triangle) && ok;
+            bool ok = gfxCreateResources(ctx.get<GfxResources>(), shaderRoot);
+            ok = gfxCreateLighting(ctx.get<GfxLighting>(), ctx.get<GfxSettings>().lighting.shadowAtlasSize, shaderRoot) && ok;
             exposure.target = gfxCreateColorTarget(glm::ivec2(1), bgfx::TextureFormat::R16F);
-            gfxCreateLighting(ctx.get<GfxLighting>(), ctx.get<GfxSettings>().lighting.shadowAtlasSize);
-            ok = gfxCreateLightBuffers(ctx.get<GfxLighting>(), shaderRoot) && ok;
             return ok && gfxIsValid(exposure.target);
         }
 
@@ -42,13 +36,10 @@ namespace roj {
 
             gfxDestroyTargets(ctx.get<GfxTargets>());
             gfxDestroyColorTarget(ctx.get<GfxExposure>().target);
-            gfxDestroyEnvBakeContext(ctx.get<GfxEnvBakeContext>());
             gfxDestroyEnvironment(ctx.get<GfxEnvironment>());
-            gfxDestroyLightBuffers(ctx.get<GfxLighting>());
             gfxDestroyLighting(ctx.get<GfxLighting>());
             gfxDestroyResources(ctx.get<GfxResources>());
 
-            ctx.erase<GfxEnvBakeContext>();
             ctx.erase<GfxExposure>();
             ctx.erase<GfxTargets>();
             ctx.erase<GfxResources>();
@@ -59,26 +50,6 @@ namespace roj {
         }
 
     } // anonymous namespace
-
-    // =================================================================================================================
-    // Environment bake resources (the bake itself lives with the environment code)
-    // =================================================================================================================
-    bool gfxCreateEnvBakeContext(GfxEnvBakeContext& r, const char* root, bgfx::VertexBufferHandle triangle) {
-        r.triangle = triangle;
-        bool ok = gfxCreateProgram(r.capture, root, "fullscreen", "env_capture");
-        ok = gfxCreateProgram(r.irradiance, root, "fullscreen", "env_irradiance") && ok;
-        ok = gfxCreateProgram(r.prefilter, root, "fullscreen", "env_prefilter") && ok;
-        r.cube = bgfx::createUniform("s_cube", bgfx::UniformType::Sampler);
-        r.bake = bgfx::createUniform("u_envBake", bgfx::UniformType::Vec4);
-        gfxCreateFullscreenUniforms(r.io);
-        return ok;
-    }
-
-    void gfxDestroyEnvBakeContext(GfxEnvBakeContext& r) {
-        gfxReleaseAll(r.capture, r.irradiance, r.prefilter, r.cube, r.bake);
-        gfxDestroyFullscreenUniforms(r.io);
-        r.triangle = BGFX_INVALID_HANDLE;
-    }
 
     // =================================================================================================================
     // Entry points
@@ -96,7 +67,7 @@ namespace roj {
         }
 
         bool ok = createRenderer(reg, gi.shaderRoot);
-        if (ok && !gfxBakeEnvironment(reg.ctx().get<GfxEnvironment>(), reg.ctx().get<GfxEnvBakeContext>(), kGfxViewShadow)) {
+        if (ok && !gfxBakeEnvironment(reg.ctx().get<GfxEnvironment>(), reg.ctx().get<GfxResources>(), kGfxViewShadow)) {
             logWrite(LogError, "environment bake failed");
             ok = false;
         }
@@ -121,7 +92,7 @@ namespace roj {
     //   ssao          camera          depth                              ao (aoScratch in between)
     //   opaque        camera          lighting, environment, ao, depth   hdr
     //   sky           camera          environment cube, depth            hdr
-    //   transparent   camera          lighting, environment, ao, depth   hdr
+    //   transparent   camera          lighting, environment, depth       hdr
     //   exposure      -               hdr                                exposure (1x1)
     //   bloom         -               hdr                                bloom[0..]
     //   tonemap       -               hdr, bloom[0], exposure            ldr
@@ -166,11 +137,11 @@ namespace roj {
         if (s.ssao.enabled)
             gfxPassSSAO(r, s.ssao, camera, t.depth, t.ao, t.aoScratch, kGfxViewSsao);
 
-        const GfxForwardInputs forward{ lighting, env, s.ssao.enabled ? t.ao.tex : none };
-        gfxPassOpaque(reg, r, hdrView, forward, lists.opaque, kGfxViewOpaque);
+        gfxPassOpaque(reg, r, hdrView, { lighting, env, s.ssao.enabled ? t.ao.tex : none }, lists.opaque, kGfxViewOpaque);
         if (s.sky.enabled)
             gfxPassSky(r, s.sky, hdrView, env.source, kGfxViewSky);
-        gfxPassTransparent(reg, r, hdrView, forward, lists.blend, kGfxViewTransparent);
+        // The AO buffer holds what lies *behind* a transparent surface, so it gets none.
+        gfxPassTransparent(reg, r, hdrView, { lighting, env, none }, lists.blend, kGfxViewTransparent);
 
         if (s.exposure.automatic)
             gfxPassAutoExposure(r, s.exposure, t.hdr, exposure, kGfxViewExposure);

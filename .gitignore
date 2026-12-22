@@ -1,0 +1,12 @@
+/out/
+/.vs/
+
+# libraries: only the small ones that you may edit
+/deps/*
+!/deps/imgui/
+!/deps/stb/
+!/deps/nlohmann/
+
+# models and textures are too big for git
+/assets/*
+!/assets/shaders/

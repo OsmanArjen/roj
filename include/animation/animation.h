@@ -12,8 +12,7 @@
 #include <entt/entity/fwd.hpp>
 #include <entt/entity/entity.hpp>
 #include <entt/container/dense_map.hpp>
-#include <animation/graph.h>
-#include <animation/threaded_graph.h>
+
 namespace roj {
 
 
@@ -46,21 +45,6 @@ namespace roj {
         std::vector<NodePose> rest;         // node index  -> local pose at instantiation
         std::vector<SkinJoint> skinJoints;       // joint index -> node + inverse bind matrix
         std::vector<entt::id_type> parents;
-    };
-
-    struct ActiveAnimation {
-        float time = 0.0f;
-        float speed = 1.0f;
-        bool loop = true;
-        bool playing = false;
-        float weight = 1.0f;// whole-animation blend weight
-    };
-
-
-    struct AnimationPlayer {
-        AnimationGraph basegraph;
-        ThreadedAnimationGraph threadedgraph;
-        entt::dense_map<entt::id_type, ActiveAnimation> animations;
     };
 
     struct SkinPalette {

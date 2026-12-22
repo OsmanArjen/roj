@@ -1,10 +1,8 @@
 #pragma once
-#include <array>
+#include <cmath>
 #include <cstdint>
-#include <map>
 #include <string>
 #include <vector>
-#include <cmath>
 
 #include <bgfx/bgfx.h>
 #include <entt/fwd.hpp>
@@ -32,7 +30,10 @@
     X(bloomDown,           "fullscreen",       "bloom_down")     \
     X(bloomUp,             "fullscreen",       "bloom_up")       \
     X(tonemap,             "fullscreen",       "tonemap")        \
-    X(present,             "fullscreen",       "fxaa")
+    X(present,             "fullscreen",       "fxaa")           \
+    X(envCapture,          "fullscreen",       "env_capture")    \
+    X(envIrradiance,       "fullscreen",       "env_irradiance") \
+    X(envPrefilter,        "fullscreen",       "env_prefilter")
 
 // The C++ member name IS the shader name, so either side can be grepped for the other.
 //    name                  type     count
@@ -70,10 +71,11 @@
     X(u_blurDir,            Vec4,    1)              /* texel step x, y */ \
     X(u_skyParams,          Vec4,    1)              /* intensity, blur mip */ \
     X(u_exposureParams,     Vec4,    1)              /* blend factor towards this frame */ \
-    X(u_bloomParams,        Vec4,    1)              /* threshold, knee, is first level, radius */ \
+    X(u_bloomParams,        Vec4,    1)              /* threshold, knee, is first level, upsample radius */ \
     X(u_bloomTexel,         Vec4,    1)              /* 1 / source size */ \
     X(u_tonemapParams,      Vec4,    1)              /* exposure, bloom intensity, use exposure tex, compensation */ \
-    X(u_gradeParams,        Vec4,    1)              /* contrast, saturation, vignette, tonemapper */
+    X(u_gradeParams,        Vec4,    1)              /* contrast, saturation, vignette, tonemapper */ \
+    X(u_envBake,            Vec4,    1)              /* face, equirect source, mip or roughness, source size */
 
 namespace roj {
     constexpr uint16_t kGfxMaxJoints = 128;
@@ -153,6 +155,7 @@ namespace roj {
         v.origin = glm::ivec2(0);
         return v;
     }
+
     constexpr uint32_t kGfxLayerWorld = 1u << 0;
     constexpr uint32_t kGfxLayerOwnerHidden = 1u << 1;   // e.g. the player's own body or head
 
@@ -177,6 +180,7 @@ namespace roj {
         scale[2][2] = vm.depthScale;
         return glm::inverse(camera.view) * scale * camera.view;
     }
+
     struct GfxLightingSettings {
         bool     shadows = true;
         uint16_t shadowAtlasSize = 4096;     // one D32F atlas shared by every light (read once, when the atlas is created)
@@ -185,17 +189,17 @@ namespace roj {
         float    cascadeLambda = 0.75f;      // 0 = uniform splits, 1 = logarithmic
     };
 
-    struct GfxSkySettings      { bool enabled = true; float intensity = 0.5f, blurMip = 0.0f; };
-    struct GfxSSAOSettings     { bool enabled = true; float radius = 0.5f, intensity = 2.0f, bias = 0.025f; };
-    struct GfxExposureSettings { bool automatic = true; float adaptSpeed = 1.5f; };
-    struct GfxBloomSettings    { bool enabled = true; float threshold = 1.0f, knee = 0.5f, intensity = 0.35f, radius = 0.003f; };
+    struct GfxSkySettings { bool enabled = false; float intensity = 0.5f, blurMip = 0.0f; };
+    struct GfxSSAOSettings { bool enabled = true; float radius = 0.5f, intensity = 2.0f, bias = 0.025f; };
+    struct GfxExposureSettings { bool automatic = false; float adaptSpeed = 1.5f; };   // adaptSpeed: 1 / time constant (s)
+    struct GfxBloomSettings { bool enabled = true; float threshold = 1.0f, knee = 0.5f, intensity = 0.35f, radius = 1.0f; };   // radius: upsample tent, source texels
     struct GfxTonemapSettings {
-        int   tonemapper = 1;                // 0 ACES, 1 Khronos PBR Neutral
+        int   tonemapper = 0;                // 0 ACES, 1 Khronos PBR Neutral, 2 AgX
         float exposure = 1.0f;               // used when no exposure texture is given
         float exposureCompensation = 0.0f;   // stops
         float contrast = 1.0f, saturation = 1.0f, vignette = 0.0f;
     };
-    struct GfxPresentSettings  { bool fxaa = true; };
+    struct GfxPresentSettings { bool fxaa = true; };
 
     struct GfxSettings {
         GfxLightingSettings lighting;
@@ -220,9 +224,10 @@ namespace roj {
         GFX_UNIFORMS(X)
 #undef X
     };
+    // Bound wherever a texture is missing, so the shaders never branch on it.
     struct GfxFallbackTextures {
-        bgfx::TextureHandle albedo = BGFX_INVALID_HANDLE, normal = BGFX_INVALID_HANDLE, metalRough = BGFX_INVALID_HANDLE;
-        bgfx::TextureHandle emissive = BGFX_INVALID_HANDLE, occlusion = BGFX_INVALID_HANDLE;   // occlusion = plain white
+        bgfx::TextureHandle white = BGFX_INVALID_HANDLE;    // albedo, metallic-roughness, emissive, occlusion, ssao, bloom
+        bgfx::TextureHandle normal = BGFX_INVALID_HANDLE;   // flat tangent-space normal
     };
     // Created once, read-only afterwards. Every pass takes it.
     struct GfxResources {
@@ -249,7 +254,7 @@ namespace roj {
     };
     // Carried from frame to frame, so not part of GfxTargets.
     struct GfxExposure {
-        GfxColorTarget target;                   // 1x1, the adapted exposure
+        GfxColorTarget target;                   // 1x1, the adapted scene EV
         bool           valid = false;            // false until the first measurement
         int64_t        lastCounter = 0;
     };
@@ -283,31 +288,19 @@ namespace roj {
         bgfx::TextureHandle prefiltered = BGFX_INVALID_HANDLE;   // specular, mip = roughness
     };
 
-    // The environment bake lives with the environment code; its interface is unchanged.
-    struct GfxFullscreenUniforms {
-        bgfx::UniformHandle input = BGFX_INVALID_HANDLE, input1 = BGFX_INVALID_HANDLE, input2 = BGFX_INVALID_HANDLE;
-        bgfx::UniformHandle common = BGFX_INVALID_HANDLE;        // u_postParams
-    };
-    struct GfxEnvBakeContext {
-        bgfx::ProgramHandle capture = BGFX_INVALID_HANDLE, irradiance = BGFX_INVALID_HANDLE, prefilter = BGFX_INVALID_HANDLE;
-        bgfx::UniformHandle cube = BGFX_INVALID_HANDLE, bake = BGFX_INVALID_HANDLE;   // s_cube, u_envBake
-        GfxFullscreenUniforms io;
-        bgfx::VertexBufferHandle triangle = BGFX_INVALID_HANDLE;                      // borrowed
-    };
-
     // =================================================================================================================
     // Drawables
     // =================================================================================================================
-    struct GfxBounds { glm::vec3 center{ 0.0f }; float radius = 0.0f; };
     struct GfxFrustum { glm::vec4 plane[6]; };
 
-    // One thing to draw, as it is in the world. Nothing here depends on who is looking.
+    // One thing to draw, as it is in the world. Only gfxPlaceViewModels makes any of it depend on who is looking.
     struct GfxDrawable {
         const GfxMeshHandle* mesh;
         const GfxPbrMaterial* material;
         const SkinPalette* skin;          // null when static
         const GfxViewModel* viewModel;    // null for ordinary world objects
-        glm::mat4 model;
+        glm::mat4 model;                  // where it is drawn
+        glm::mat4 world;                  // where it is: the tangent frame follows this (differs from `model` for viewmodels)
         glm::vec4 sphere;                 // world centre + radius; radius < 0 = unbounded
         uint32_t  layers;
         bool      castShadows;
@@ -373,18 +366,15 @@ namespace roj {
     bool gfxCreateTargets(GfxTargets& t, glm::ivec2 size);   // replaces existing ones; on failure nothing is left
     void gfxDestroyTargets(GfxTargets& t);
 
-    void gfxCreateLighting(GfxLighting& l, uint16_t shadowAtlasSize);
+    // Shadow atlas, light and cluster buffers, u_shadowViews and the cluster compute program.
+    bool gfxCreateLighting(GfxLighting& l, uint16_t shadowAtlasSize, const char* shaderRoot);
     void gfxDestroyLighting(GfxLighting& l);
-    bool gfxCreateLightBuffers(GfxLighting& l, const char* shaderRoot);   // buffers, u_shadowViews, cluster program
-    void gfxDestroyLightBuffers(GfxLighting& l);
-    void gfxDestroyEnvironment(GfxEnvironment& e);
 
-    void gfxCreateFullscreenUniforms(GfxFullscreenUniforms& u);
-    void gfxDestroyFullscreenUniforms(GfxFullscreenUniforms& u);
-    bool gfxCreateEnvBakeContext(GfxEnvBakeContext& r, const char* shaderRoot, bgfx::VertexBufferHandle fullscreenTriangle);
-    void gfxDestroyEnvBakeContext(GfxEnvBakeContext& r);
-    bool gfxBakeEnvironment(GfxEnvironment& env, const GfxEnvBakeContext& res, uint16_t firstView,
+    // Renders the environment cube (procedural sky, or `equirect` when valid) and prefilters it for lighting.
+    // Submits on bgfx views [firstView, firstView + 48) and calls bgfx::frame() itself.
+    bool gfxBakeEnvironment(GfxEnvironment& env, const GfxResources& r, bgfx::ViewId firstView,
         bgfx::TextureHandle equirect = BGFX_INVALID_HANDLE);
+    void gfxDestroyEnvironment(GfxEnvironment& e);
 
     // =================================================================================================================
     // Passes. Each one is a free function: what it reads and what it writes is in the signature.

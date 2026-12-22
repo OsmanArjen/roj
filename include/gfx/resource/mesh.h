@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <entt/entity/fwd.hpp>
+#include <glm/vec3.hpp>
 
 namespace roj {
 
@@ -59,9 +60,8 @@ namespace roj {
 	// referenced after the upload, so it may be shrunk or cleared afterwards.
 	//
 	// Mapping notes (see mesh.cpp): the enums above are NOT bgfx's enums and are
-	// translated explicitly. bgfx has no vertex attribute type for Int8 / Uint16 /
-	// Int32 / Uint32 and only 8 texcoord slots, so those are rejected with an error
-	// log instead of being cast into undefined territory.
+	// translated explicitly. bgfx has only 8 texcoord slots, so TexCoord8..15 are
+	// rejected with an error log instead of being cast into undefined territory.
 	struct GfxMeshData {
 		std::vector<GfxVertexAttribute> layout;
 		std::vector<std::byte> vertices;
@@ -82,7 +82,9 @@ namespace roj {
 		bool valid() const { return vbh != kGfxInvalidIdx && ibh != kGfxInvalidIdx; }
 	};
 
-	struct GfxMeshInstance { entt::entity id; };
+	// Bounding sphere of the mesh in its own space, added next to GfxMeshHandle at upload when the positions are
+	// 3+ floats. The renderer culls with it; a mesh without one is never culled.
+	struct GfxBounds { glm::vec3 center{ 0.0f }; float radius = 0.0f; };
 
-	struct GfxMaterialInstance { entt::entity id; };
+	struct GfxMeshInstance { entt::entity id; };
 }

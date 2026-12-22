@@ -53,7 +53,7 @@ namespace roj {
         struct Atlas {
             int cells;
             std::vector<uint8_t> used;
-            explicit Atlas(int sizePx) : cells(sizePx / kAtlasCell), used(size_t(cells) * cells, 0) {}
+            explicit Atlas(int sizePx) : cells(sizePx / kAtlasCell), used(size_t(cells)* cells, 0) {}
             bool alloc(int sizePx, glm::ivec2& out) {
                 const int n = std::max(1, sizePx / kAtlasCell);
                 for (int y = 0; y + n <= cells; ++y)
@@ -72,10 +72,13 @@ namespace roj {
             }
         };
 
+        // The shadow views one light got: lights.sh reads views [first, first + count). first < 0 = unshadowed.
+        struct ShadowRange { int first = -1, count = 0; };
+
         // The shadow views of one frame. Each one added is a GfxView to render and, in the same order, the
         // kGfxShadowViewVec4s that lights.sh samples its tile with.
         struct ShadowBuilder {
-            GfxLighting&               lighting;
+            GfxLighting& lighting;
             const GfxLightingSettings& settings;
             Conv                       conv;
             bool                       originBottomLeft;
@@ -84,6 +87,7 @@ namespace roj {
             bool hasRoom(size_t views) const { return lighting.shadowViews.size() + views <= kGfxMaxShadowViews; }
             int  count() const { return int(lighting.shadowViews.size()); }
 
+            // params: x texel size (world, or per unit of distance if perspective), y perspective?, z normal bias, w depth bias
             void add(const glm::mat4& view, const glm::mat4& projection, glm::ivec2 pos, int size,
                 const glm::vec4& params, float splitFar) {
                 lighting.shadowViews.push_back(GfxView{ pos, glm::ivec2(size), view, projection, lighting.shadowFb });
@@ -101,7 +105,7 @@ namespace roj {
                 data.push_back(conv.homogeneous ? 0.5f * (row(2) + row(3)) : row(2));
                 data.push_back(row(3));
                 data.emplace_back(u0, originBottomLeft ? 1.0f - v0 : v0, extent, originBottomLeft ? -extent : extent);
-                data.push_back(params);   // x texel size (world, or angular if perspective), y perspective?, z normal bias, w depth bias
+                data.push_back(params);
                 data.emplace_back(splitFar, 0.0f, 0.0f, 0.0f);   // cascades: far edge in view depth
             }
         };
@@ -114,8 +118,7 @@ namespace roj {
 
         // Cascaded shadow map: split the camera frustum, wrap each slice in a bounding sphere (so the
         // size doesn't change when the camera turns), and snap the ortho box to whole texels (so edges don't shimmer).
-        int buildCascades(ShadowBuilder& s, const GfxView& camera, const GfxDirectionalLight& light,
-            const glm::vec3& dir, int& count) {
+        ShadowRange buildCascades(ShadowBuilder& s, const GfxView& camera, const GfxDirectionalLight& light, const glm::vec3& dir) {
             const int       tile = s.settings.shadowTile;
             const float     forward = gfxForward(camera);
             const glm::vec2 clip = depthRange(camera.projection, s.conv.homogeneous);
@@ -126,9 +129,8 @@ namespace roj {
             const glm::mat4 rot = makeLookAt(s.conv, glm::vec3(0.0f), dir, up);
             const glm::mat4 rotInv = glm::inverse(rot);
 
-            const int first = s.count();
+            ShadowRange range{ s.count(), 0 };
             float prev = zn;
-            count = 0;
             for (int i = 0; i < int(kGfxMaxCascades); ++i) {
                 glm::ivec2 pos;
                 if (!s.hasRoom(1) || !s.atlas.alloc(tile, pos)) break;
@@ -161,45 +163,50 @@ namespace roj {
                 s.add(makeLookAt(s.conv, snapped - dir * back, snapped, up), makeOrtho(s.conv, radius, back + radius),
                     pos, tile, glm::vec4(texel, 0.0f, light.shadowNormalBias, light.shadowDepthBias), split);
                 prev = split;
-                ++count;
+                ++range.count;
             }
-            return count > 0 ? first : -1;
+            return range.count > 0 ? range : ShadowRange{};
         }
 
-        int buildSpot(ShadowBuilder& s, const LocalLight& l) {
+        ShadowRange buildSpot(ShadowBuilder& s, const LocalLight& l) {
             const int tile = s.settings.shadowTile;
             glm::ivec2 pos;
-            if (!s.hasRoom(1) || !s.atlas.alloc(tile, pos)) return -1;
+            if (!s.hasRoom(1) || !s.atlas.alloc(tile, pos)) return {};
             const float fov = std::min(2.0f * l.outer + 0.05f, glm::radians(170.0f));
-            const int first = s.count();
+            const ShadowRange range{ s.count(), 1 };
             s.add(makeLookAt(s.conv, l.position, l.position + l.direction, pickUp(l.direction)),
                 makePerspective(s.conv, fov, std::max(0.05f, l.range * 0.005f), l.range), pos, tile,
                 glm::vec4(2.0f * std::tan(fov * 0.5f) / float(tile), 1.0f, l.normalBias, l.depthBias), 0.0f);
-            return first;
+            return range;
         }
 
         // Six faces in the order lights.sh expects: +X -X +Y -Y +Z -Z. Slightly over 90 degrees so the
         // PCF kernel has texels to read across face edges.
-        int buildPoint(ShadowBuilder& s, const LocalLight& l) {
+        ShadowRange buildPoint(ShadowBuilder& s, const LocalLight& l) {
             const int tile = std::max<int>(kAtlasCell, s.settings.shadowTile / 2);
-            if (!s.hasRoom(6)) return -1;
+            if (!s.hasRoom(6)) return {};
             glm::ivec2 pos[6];
             for (int f = 0; f < 6; ++f)
-                if (!s.atlas.alloc(tile, pos[f])) return -1;   // (leaks the cells already taken this frame; harmless)
+                if (!s.atlas.alloc(tile, pos[f])) return {};   // (leaks the cells already taken this frame; harmless)
             static const glm::vec3 dirs[6] = { { 1,0,0 },{ -1,0,0 },{ 0,1,0 },{ 0,-1,0 },{ 0,0,1 },{ 0,0,-1 } };
             static const glm::vec3 ups[6] = { { 0,1,0 },{ 0,1,0 },{ 0,0,1 },{ 0,0,1 },{ 0,1,0 },{ 0,1,0 } };
             const float fov = glm::radians(92.0f);
             const glm::mat4 proj = makePerspective(s.conv, fov, std::max(0.05f, l.range * 0.005f), l.range);
-            const int first = s.count();
+            const ShadowRange range{ s.count(), 6 };
             for (int f = 0; f < 6; ++f)
                 s.add(makeLookAt(s.conv, l.position, l.position + dirs[f], ups[f]), proj, pos[f], tile,
                     glm::vec4(2.0f * std::tan(fov * 0.5f) / float(tile), 1.0f, l.normalBias, l.depthBias), 0.0f);
-            return first;
+            return range;
         }
 
     } // namespace
 
-    bool gfxCreateLightBuffers(GfxLighting& lighting, const char* shaderRoot) {
+    bool gfxCreateLighting(GfxLighting& l, uint16_t shadowAtlasSize, const char* shaderRoot) {
+        // one depth atlas shared by every shadow view
+        l.shadowAtlas = bgfx::createTexture2D(shadowAtlasSize, shadowAtlasSize, false, 1, bgfx::TextureFormat::D32F,
+            BGFX_TEXTURE_RT | BGFX_SAMPLER_COMPARE_LEQUAL | BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
+        l.shadowFb = bgfx::createFrameBuffer(1, &l.shadowAtlas, false);
+
         if (!(bgfx::getCaps()->supported & BGFX_CAPS_COMPUTE)) {
             logWrite(LogError, "light clustering needs compute shader support");
             return false;
@@ -207,24 +214,25 @@ namespace roj {
 
         bgfx::VertexLayout vec4Layout;
         vec4Layout.begin().add(bgfx::Attrib::TexCoord0, 4, bgfx::AttribType::Float).end();
-        lighting.lightBuffer = bgfx::createDynamicVertexBuffer(kGfxMaxLights * kGfxLightVec4s, vec4Layout,
-            BGFX_BUFFER_COMPUTE_READ);
-        lighting.clusterBuffer = bgfx::createDynamicIndexBuffer(kGfxClusterCount * kGfxClusterStride,
+        l.lightBuffer = bgfx::createDynamicVertexBuffer(kGfxMaxLights * kGfxLightVec4s, vec4Layout, BGFX_BUFFER_COMPUTE_READ);
+        l.clusterBuffer = bgfx::createDynamicIndexBuffer(kGfxClusterCount * kGfxClusterStride,
             BGFX_BUFFER_COMPUTE_READ_WRITE | BGFX_BUFFER_INDEX32);
-        lighting.u_shadowViews = bgfx::createUniform("u_shadowViews", bgfx::UniformFreq::Frame, bgfx::UniformType::Vec4,
+        l.u_shadowViews = bgfx::createUniform("u_shadowViews", bgfx::UniformFreq::Frame, bgfx::UniformType::Vec4,
             uint16_t(kGfxMaxShadowViews * kGfxShadowViewVec4s));
 
         const bgfx::ShaderHandle cs = gfxLoadShader(gfxShaderPath(shaderRoot, "cs", "cluster").c_str());
-        if (bgfx::isValid(cs)) lighting.clusterProgram = bgfx::createProgram(cs, true);
-        if (!bgfx::isValid(lighting.clusterProgram)) {
+        if (bgfx::isValid(cs)) l.clusterProgram = bgfx::createProgram(cs, true);
+        if (!bgfx::isValid(l.clusterProgram)) {
             logWrite(LogError, "cluster compute program failed to load");
             return false;
         }
-        return bgfx::isValid(lighting.lightBuffer) && bgfx::isValid(lighting.clusterBuffer);
+        return bgfx::isValid(l.shadowFb) && bgfx::isValid(l.lightBuffer) && bgfx::isValid(l.clusterBuffer);
     }
 
-    void gfxDestroyLightBuffers(GfxLighting& lighting) {
-        gfxReleaseAll(lighting.lightBuffer, lighting.clusterBuffer, lighting.clusterProgram, lighting.u_shadowViews);
+    void gfxDestroyLighting(GfxLighting& l) {
+        gfxReleaseAll(l.lightBuffer, l.clusterBuffer, l.clusterProgram, l.u_shadowViews, l.shadowFb, l.shadowAtlas);
+        l.shadowViews.clear();
+        l.shadowData.clear();
     }
 
     void gfxPrepareLights(entt::registry& reg, const GfxView& camera, const GfxLightingSettings& settings, const GfxSkySettings& sky,
@@ -240,13 +248,13 @@ namespace roj {
             Atlas(settings.shadowAtlasSize) };
         const bool shadowsOn = settings.shadows && bgfx::isValid(lighting.shadowAtlas);
 
-        std::vector<glm::vec4> lightData;   // kGfxLightVec4s per light: position/range, color/type, direction/spotScale, spotOffset/shadow info
+        std::vector<glm::vec4> lightData;   // kGfxLightVec4s per light: position/range, color/type, direction/spotScale, spotOffset/shadow views
         auto push = [&](const glm::vec3& pos, float range, const glm::vec3& color, float type, const glm::vec3& dir,
-            float spotScale, float spotOffset, int firstShadow, int shadowCount) {
+            float spotScale, float spotOffset, ShadowRange shadow) {
                 lightData.emplace_back(pos, range);
                 lightData.emplace_back(color, type);
                 lightData.emplace_back(dir, spotScale);
-                lightData.emplace_back(spotOffset, float(firstShadow), float(shadowCount), 0.0f);
+                lightData.emplace_back(spotOffset, float(shadow.first), float(shadow.count), 0.0f);
             };
 
         // ---- directional lights (unbounded: they never enter the clusters)
@@ -255,52 +263,43 @@ namespace roj {
             if (nDir >= kGfxMaxDirectional) break;
             const glm::mat4 m = global;
             const glm::vec3 dir = glm::normalize(glm::vec3(m * glm::vec4(0, 0, -1, 0)));
-            int first = -1, count = 0;
-            if (shadowsOn && light.castShadows)
-                first = buildCascades(shadows, camera, light, dir, count);
-            push(glm::vec3(0.0f), 0.0f, light.color * light.illuminance, 0.0f, dir, 0.0f, 0.0f, first, count);
+            const ShadowRange shadow = shadowsOn && light.castShadows ? buildCascades(shadows, camera, light, dir) : ShadowRange{};
+            push(glm::vec3(0.0f), 0.0f, light.color * light.illuminance, 0.0f, dir, 0.0f, 0.0f, shadow);
             ++nDir;
         }
 
         // ---- local lights: frustum-cull, then keep the nearest ones if there are too many
         const GfxFrustum frustum = gfxFrustum(camera);
         std::vector<LocalLight> locals;
-        for (auto&& [e, light, global] : reg.view<GfxPointLight, Transform::GlobalMatrix>().each()) {
-            const glm::mat4 m = global;
-            LocalLight l;
-            l.position = glm::vec3(m[3]); l.range = light.range;
-            if (!gfxSphereVisible(frustum, l.position, l.range)) continue;
+        auto gather = [&](const glm::mat4& m, const auto& light) -> LocalLight* {
+            const glm::vec3 position(m[3]);
+            if (!gfxSphereVisible(frustum, position, light.range)) return nullptr;
+            LocalLight& l = locals.emplace_back();
+            l.position = position; l.range = light.range;
             l.color = light.color * light.intensity;
             l.shadow = light.castShadows; l.normalBias = light.shadowNormalBias; l.depthBias = light.shadowDepthBias;
             l.distance = glm::distance(l.position, eye);
-            locals.push_back(l);
-        }
+            return &l;
+            };
+        for (auto&& [e, light, global] : reg.view<GfxPointLight, Transform::GlobalMatrix>().each())
+            gather(global, light);
         for (auto&& [e, light, global] : reg.view<GfxSpotLight, Transform::GlobalMatrix>().each()) {
             const glm::mat4 m = global;
-            LocalLight l;
-            l.position = glm::vec3(m[3]); l.range = light.range;
-            if (!gfxSphereVisible(frustum, l.position, l.range)) continue;
-            l.spot = true;
-            l.direction = glm::normalize(glm::vec3(m * glm::vec4(0, 0, -1, 0)));
+            LocalLight* l = gather(m, light);
+            if (!l) continue;
             const float cosOuter = std::cos(light.outerAngle), cosInner = std::cos(light.innerAngle);
-            l.spotScale = 1.0f / std::max(cosInner - cosOuter, 1e-4f);
-            l.spotOffset = -cosOuter * l.spotScale;
-            l.outer = light.outerAngle;
-            l.color = light.color * light.intensity;
-            l.shadow = light.castShadows; l.normalBias = light.shadowNormalBias; l.depthBias = light.shadowDepthBias;
-            l.distance = glm::distance(l.position, eye);
-            locals.push_back(l);
+            l->spot = true;
+            l->direction = glm::normalize(glm::vec3(m * glm::vec4(0, 0, -1, 0)));
+            l->spotScale = 1.0f / std::max(cosInner - cosOuter, 1e-4f);
+            l->spotOffset = -cosOuter * l->spotScale;
+            l->outer = light.outerAngle;
         }
         std::sort(locals.begin(), locals.end(), [](const LocalLight& a, const LocalLight& b) { return a.distance < b.distance; });
         if (locals.size() > kGfxMaxLights - nDir) locals.resize(kGfxMaxLights - nDir);
 
         for (const LocalLight& l : locals) {   // nearest lights get shadow tiles first
-            int first = -1, count = 0;
-            if (shadowsOn && l.shadow) {
-                first = l.spot ? buildSpot(shadows, l) : buildPoint(shadows, l);
-                count = first < 0 ? 0 : (l.spot ? 1 : 6);
-            }
-            push(l.position, l.range, l.color, l.spot ? 2.0f : 1.0f, l.direction, l.spotScale, l.spotOffset, first, count);
+            const ShadowRange shadow = shadowsOn && l.shadow ? (l.spot ? buildSpot(shadows, l) : buildPoint(shadows, l)) : ShadowRange{};
+            push(l.position, l.range, l.color, l.spot ? 2.0f : 1.0f, l.direction, l.spotScale, l.spotOffset, shadow);
         }
 
         // ---- upload
@@ -319,7 +318,7 @@ namespace roj {
         lighting.frame.clusterProj = unprojection(camera.projection, forward);
 
         lighting.frame.camPos = glm::vec4(eye, forward);
-        lighting.frame.lightParams = glm::vec4(float(nDir), shadowsOn ? 1.0f : 0.0f, (1.0f / float(settings.shadowAtlasSize)), float(lightCount));
+        lighting.frame.lightParams = glm::vec4(float(nDir), shadowsOn ? 1.0f : 0.0f, 1.0f / float(settings.shadowAtlasSize), float(lightCount));
         lighting.frame.envParams = glm::vec4(sky.intensity, float(kGfxPrefilterMips - 1), 0.0f, 0.0f);
     }
 

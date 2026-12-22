@@ -24,8 +24,7 @@ namespace {
     using texture_res_t = std::shared_ptr<bimg::ImageContainer>;
 
     roj::GfxPbrMaterial convertMaterial(entt::registry& reg, roj::ModelAsset& model, std::shared_ptr<aiMaterial> aimat) {
-        // A texture is addressed by (semantic, slot). Most semantics only use slot 0,
-        // but the extension textures below share a semantic and differ by slot.
+        // A texture is addressed by (semantic, slot); every texture below uses slot 0.
         auto load = [&](aiTextureType type, unsigned int slot = 0) -> entt::entity {
             aiString name;
             if (aimat->GetTexture(type, slot, &name) != AI_SUCCESS)
@@ -78,30 +77,6 @@ namespace {
         if (aimat->Get(AI_MATKEY_TWOSIDED, twoside) == AI_SUCCESS)
             material.doubleSided = twoside;
 
-        // ---- KHR_materials_clearcoat ----
-        aimat->Get(AI_MATKEY_CLEARCOAT_FACTOR, material.clearcoatFactor);
-        aimat->Get(AI_MATKEY_CLEARCOAT_ROUGHNESS_FACTOR, material.clearcoatRoughnessFactor);
-        aimat->Get(AI_MATKEY_GLTF_TEXTURE_SCALE(aiTextureType_CLEARCOAT, 2), material.clearcoatNormalScale);
-        material.clearcoat = load(AI_MATKEY_CLEARCOAT_TEXTURE);            // CLEARCOAT, slot 0
-        material.clearcoatRoughness = load(AI_MATKEY_CLEARCOAT_ROUGHNESS_TEXTURE);  // CLEARCOAT, slot 1
-        material.clearcoatNormal = load(AI_MATKEY_CLEARCOAT_NORMAL_TEXTURE);     // CLEARCOAT, slot 2
-
-        // ---- KHR_materials_transmission ----
-        aimat->Get(AI_MATKEY_TRANSMISSION_FACTOR, material.transmissionFactor);
-        material.transmission = load(AI_MATKEY_TRANSMISSION_TEXTURE);               // TRANSMISSION, slot 0
-
-        // ---- KHR_materials_volume ----
-        aimat->Get(AI_MATKEY_VOLUME_THICKNESS_FACTOR, material.thicknessFactor);
-        aimat->Get(AI_MATKEY_VOLUME_ATTENUATION_DISTANCE, material.attenuationDistance);
-        material.thickness = load(AI_MATKEY_VOLUME_THICKNESS_TEXTURE);              // TRANSMISSION, slot 1
-
-        aiColor3D attenuation;
-        if (aimat->Get(AI_MATKEY_VOLUME_ATTENUATION_COLOR, attenuation) == AI_SUCCESS)
-            material.attenuationColor = { attenuation.r, attenuation.g, attenuation.b };
-
-        // ---- KHR_materials_ior ----
-        aimat->Get(AI_MATKEY_REFRACTI, material.ior);
-
         return material;
     }
 
@@ -120,7 +95,7 @@ namespace {
     }
 
     void loadMeshes(roj::ModelScene& scene, entt::registry& reg, const roj::ModelAsset& asset) {
-        for (uint32_t i = 0; i < asset.meshes.size(); i++){
+        for (uint32_t i = 0; i < asset.meshes.size(); i++) {
             scene.meshes[i] = reg.create();
             reg.emplace<roj::GfxMeshData>(scene.meshes[i], std::move(asset.meshes[i]));
         }
@@ -168,7 +143,7 @@ namespace {
         return nodeEntities;
     }
 
-} 
+}
 
 namespace roj {
 
@@ -199,15 +174,15 @@ namespace roj {
         std::vector<entt::entity> nodeEntities = instantiateNodes(reg, model, sceneRoot);
         roj::Transform::attach(reg, sceneRoot, root.entity());
         if (model.animations.empty() && model.rig.joints.empty())
-            return; 
+            return;
 
         std::vector<entt::entity> rigEntities;
         std::vector<std::string> rigNames;
-		std::vector<entt::id_type> rigParents;
+        std::vector<entt::id_type> rigParents;
         for (const auto& [node, name] : model.rig.nodes) {
             rigEntities.push_back(nodeEntities[node.sceneNode]);
             rigNames.push_back(name);
-			rigParents.push_back(node.parentIdx);
+            rigParents.push_back(node.parentIdx);
         }
         reg.emplace<Rig>(sceneRoot, makeRig(reg, rigEntities, rigParents, rigNames, model.rig.joints));
     }

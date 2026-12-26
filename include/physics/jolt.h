@@ -1,134 +1,146 @@
 #pragma once
 
-#include <memory>
+// Physics. You put one of two components on an entity that has a Transform. Jolt itself stays inside jolt.cpp.
+//
+//   PhysicsBody        a wall, a door, a crate, a trigger
+//   PhysicsCharacter   something that walks: the player, a guard
+//
+// The body exists as long as the component does. reg.patch on the component builds it again with the new values.
+//
+// Every Transform has one owner. Who that is depends on the component next to it:
+//
+//   Motion::Static      nobody moves it. If you do anyway, the collider goes along
+//   Motion::Kinematic   you: write the Transform in a tick. The collider follows, pushes crates and carries who stands on it
+//   Motion::Dynamic     physics. If you write the Transform, that is a teleport
+//   PhysicsCharacter    physics, as fast as its `velocity` says. Writing the position is a teleport; the rotation is yours
+//
+// Physics runs in ticks of the same length, and there are more or fewer pictures than ticks:
+//
+//   physicsRestore                    every Transform back to where its last tick left it
+//   your code, physicsStep, events    for every tick that is due
+//   physicsShow                       every Transform between its last two ticks, for the picture
 
-#include <Jolt/Jolt.h>  // must be the first Jolt include
-#include <Jolt/Core/JobSystemThreadPool.h>
-#include <Jolt/Core/TempAllocator.h>
-#include <Jolt/Physics/Character/Character.h>
-#include <Jolt/Physics/PhysicsSystem.h>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
 
-#include <Jolt/Physics/Ragdoll/Ragdoll.h>
-#include <Jolt/Skeleton/Skeleton.h>
-#include <Jolt/Skeleton/SkeletonPose.h>
-#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
-#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
-#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
-
-#include <entt/entity/registry.hpp>
+#include <entt/entity/entity.hpp>
+#include <entt/entity/fwd.hpp>
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 namespace roj {
 
-    inline constexpr JPH::ObjectLayer     kLayerStatic = 0;
-    inline constexpr JPH::ObjectLayer     kLayerMoving = 1;  // characters
-    inline constexpr JPH::ObjectLayer     kLayerProp = 2;    // dynamic bodies (projectiles, debris, ...)
-    inline constexpr JPH::BroadPhaseLayer kBroadStatic{ 0 };
+    enum class Motion : uint8_t { Static, Kinematic, Dynamic };
 
-    // Props always collide with static geometry and with each other. Whether they also collide with
-    // characters is a choice: false means shots can't hit (or get stuck inside) the player that fired
-    // them, but the player can't push props around either. Flip to true once spawn points are
-    // guaranteed to be outside the character capsule.
-    inline constexpr bool kPropsCollideWithCharacters = false;
-    inline constexpr JPH::BroadPhaseLayer kBroadMoving{ 1 };
-
-    // Jolt requires these three small virtual interfaces; they are the only virtuals in the module.
-    // Rules encoded: static never collides with static; everything else collides, except that
-    // props vs characters is controlled by kPropsCollideWithCharacters.
-    struct PhysicsLayers {
-        struct Pair final : JPH::ObjectLayerPairFilter {
-            bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
-                if (a == kLayerStatic) return b != kLayerStatic;
-                if (b == kLayerStatic) return true;
-                if (a == b) return true;  // character-character, prop-prop
-                return kPropsCollideWithCharacters;
-            }
-        } pair;
-
-        struct Broad final : JPH::BroadPhaseLayerInterface {
-            JPH::uint GetNumBroadPhaseLayers() const override { return 2; }
-            JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer l) const override {
-                return l == kLayerStatic ? kBroadStatic : kBroadMoving;
-            }
-#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
-            const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer) const override { return "layer"; }
-#endif
-        } broad;
-
-        struct ObjVsBroad final : JPH::ObjectVsBroadPhaseLayerFilter {
-            bool ShouldCollide(JPH::ObjectLayer l, JPH::BroadPhaseLayer b) const override {
-                return l == kLayerStatic ? b == kBroadMoving : true;
-            }
-        } objVsBroad;
+    // What a body is. That decides what it collides with: the table is at the top of jolt.cpp.
+    enum class Layer : uint8_t {
+        World,       // walls, doors, lifts
+        Prop,        // crates. Everything collides with them. A dynamic body in World counts as one
+        Character,   // every PhysicsCharacter
+        Debris,      // falls on the world and on props, but nobody bumps into it: shells, splinters
+        Trigger,     // stops nothing, but sends Entered and Left
+        Count
     };
 
-    // Registry ctx variable. Jolt keeps pointers into these, so they are heap-owned and stable.
-    struct PhysicsWorld {
-        std::unique_ptr<PhysicsLayers>            layers;
-        std::unique_ptr<JPH::TempAllocatorImpl>   temp;
-        std::unique_ptr<JPH::JobSystemThreadPool> jobs;
-        std::unique_ptr<JPH::PhysicsSystem>       system;  // declared last => destroyed first
+    // The numbers mean the same as in roj::shapes, so a collider fits the mesh that was made with them. The origin is in
+    // the middle, the long axis is Y.
+    enum class ShapeType : uint8_t {
+        Box,         // size = all of it                        shapes::box(size)
+        Sphere,      // size.x = radius                         shapes::sphere(radius)
+        Capsule,     // size.x = radius, size.y = the middle    shapes::capsule(radius, cylinderHeight)
+        Cylinder,    // size.x = radius, size.y = height        shapes::cylinder(radius, height)
+        Cone,        // size.x = radius, size.y = height        shapes::cone(radius, height)
+        Mesh,        // what physicsBuildMesh made for the entity `mesh`
     };
 
-    // Component: marks an entity as a physics-driven character.
-    struct PhysicsCharacter {
-        JPH::Ref<JPH::Character> body;
-        float jumpSpeed = 15.0f;  // m/s, about 1.3 m of height at 9.81 gravity
+    struct PhysicsShape {
+        ShapeType    type = ShapeType::Box;
+        glm::vec3    size{ 1.0f };
+        entt::entity mesh = entt::null;
     };
 
-    struct CharacterDesc {
-        float height = 1.8f;   // feet to top of head
-        float radius = 0.35f;
-        float maxSlopeDeg = 50.0f;
-        float mass = 70.0f;
-        float jumpSpeed = 15.0f;
-    };
-    struct StaticMeshCollider {};
 
-    // ---- Dynamic bodies --------------------------------------------------------------------------
-    // Parameters of `size` follow roj::shapes so a collider can be built from the same numbers as
-    // its visual mesh:
-    //   Box      size = full extents (x, y, z)           shapes::box(size)
-    //   Sphere   size.x = radius                         shapes::sphere(radius)
-    //   Capsule  size.x = radius, size.y = cylinder h    shapes::capsule(radius, cylinderHeight)
-    //   Cylinder size.x = radius, size.y = height        shapes::cylinder(radius, height)
-    //   Cone     size.x = radius, size.y = height        shapes::cone(radius, height)
-    // All shapes are centered on the entity's origin, long axis along Y.
-    enum class ColliderShape { Box, Sphere, Capsule, Cylinder, Cone };
+    struct PhysicsBody {
+        PhysicsShape shape;
+        Motion       motion = Motion::Static;
+        Layer        layer = Layer::World;
 
-    struct PhysicsBodyDesc {
-        ColliderShape shape = ColliderShape::Box;
-        glm::vec3 size{ 1.0f };
-        float mass = 1.0f;  // kg; inertia is derived from the shape
+        // The rest is for Motion::Dynamic.
+        float mass = 1.0f;              // kg
         float friction = 0.5f;
-        float restitution = 0.2f;
+        float restitution = 0.2f;       // how much it bounces, 0 to 1
         float linearDamping = 0.05f;
         float angularDamping = 0.05f;
-        glm::vec3 linearVelocity{ 0.0f };
-        glm::vec3 angularVelocity{ 0.0f };
-        bool continuousCollision = false;  // sweep against static geometry; use for fast, small bodies
+        bool  continuous = false;       // for small, fast things. Without it they can jump through a thin wall
+        bool  reportTouches = false;    // send Touched whenever it hits something
+        entt::entity ignore = entt::null;   // passes through this one, e.g. through who threw it
+
+        static void on_construct(entt::registry& reg, entt::entity e);
+        static void on_update(entt::registry& reg, entt::entity e);
+        static void on_destroy(entt::registry& reg, entt::entity e);
     };
 
-    // Component: the entity's Transform is driven by this Jolt body. Destroying the entity (or
-    // removing the component) removes the body from the world.
-    struct PhysicsBody {
-        JPH::BodyID id;
+    struct PhysicsCharacter {
+        float height = 1.8f;            // to change it (crouching), use reg.patch
+        float radius = 0.35f;
+        float maxSlopeDeg = 50.0f;      // it slides down steeper ones
+        float stepHeight = 0.4f;
+        float mass = 70.0f;             // kg, what it weighs on a crate
+        float strength = 500.0f;        // N, how hard it pushes
+
+        glm::vec3 velocity{ 0.0f };     // m/s, seen from the ground it stands on. Physics adds gravity and takes away what
+                                        // a wall stopped, so after a tick this is how fast it really was. Jump: set y
+        float     gravityScale = 1.0f;
+
+        // Written by physicsStep.
+        bool         grounded = false;
+        entt::entity ground = entt::null;   // what it stands on
+
+        static void on_construct(entt::registry& reg, entt::entity e);
+        static void on_update(entt::registry& reg, entt::entity e);
+        static void on_destroy(entt::registry& reg, entt::entity e);
     };
 
-    // Creates a dynamic body at the entity's Transform (position + rotation) and adds PhysicsBody.
-    // Replaces an existing body. False if the shape is invalid or the world is out of bodies.
-    bool physicsAddBody(entt::registry& reg, entt::entity e, const PhysicsBodyDesc& desc);
-    void physicsRemoveBody(entt::registry& reg, entt::entity e);
 
-    void physicsInit(entt::registry& reg);      // also creates the ground plane
-    void physicsShutdown(entt::registry& reg);  // call before the registry is destroyed
+    struct Touched { entt::entity entity, other; glm::vec3 point; float speed; };
+    struct Entered { entt::entity trigger, other; };
+    struct Left { entt::entity trigger, other; };
+
+    // ---- once per program, once per tick, once per frame ----------------------------------------------------------------
+
+    void physicsInit(entt::registry& reg);
+    void physicsShutdown(entt::registry& reg);
     void physicsStep(entt::registry& reg, float dt);
-    std::size_t physicsBuildStaticColliders(entt::registry& reg);
 
-    void physicsAddCharacter(entt::registry& reg, entt::entity e, const CharacterDesc& desc = {});
-    void physicsCharacterMove(entt::registry& reg, entt::entity e, const glm::vec3& velocity, bool jump, float dt);
-    glm::vec3 physicsCharacterPosition(const entt::registry& reg, entt::entity e);
-    bool physicsCharacterGrounded(entt::registry& reg, entt::entity e);
-    float physicsCameraProbe(void* user, const glm::vec3& from, const glm::vec3& to);
+    void physicsRestore(entt::registry& reg);             // before the ticks of a frame
+    void physicsShow(entt::registry& reg, float alpha);   // after them. alpha: how far on the way to the next tick, 0 to 1
+
+
+    struct CollisionPart { entt::entity mesh; glm::mat4 at; };
+
+    bool physicsBuildMesh(entt::registry& reg, entt::entity owner, std::span<const CollisionPart> parts);
+    bool physicsHasMesh(const entt::registry& reg, entt::entity owner);
+
+
+
+    struct RayHit { entt::entity entity; glm::vec3 point, normal; float distance; };
+
+    std::optional<RayHit> physicsRaycast(const entt::registry& reg, const glm::vec3& from, const glm::vec3& direction,
+        float range, entt::entity ignore = entt::null);
+
+    std::optional<RayHit> physicsSweep(const entt::registry& reg, const glm::vec3& from, const glm::vec3& direction,
+        float range, float radius, entt::entity ignore = entt::null);
+    // Everything that is at least partly inside a ball. Each entity once.
+    std::vector<entt::entity> physicsOverlap(const entt::registry& reg, const glm::vec3& center, float radius);
+
+    glm::vec3 physicsVelocity(const entt::registry& reg, entt::entity e);
+    void physicsSetVelocity(entt::registry& reg, entt::entity e, const glm::vec3& velocity, const glm::vec3& spin = glm::vec3(0.0f));
+    void physicsPush(entt::registry& reg, entt::entity e, const glm::vec3& impulse);   // kg m/s, at its centre of mass
+
+    // The box around a body or a character, to draw it.
+    struct PhysicsBox { glm::vec3 center, size; glm::quat rotation; };
+    std::optional<PhysicsBox> physicsBox(const entt::registry& reg, entt::entity e);
 
 }  // namespace roj

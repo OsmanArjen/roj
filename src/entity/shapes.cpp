@@ -164,9 +164,9 @@ namespace roj {
 
 			for (uint32_t i = 0; i + 1 < rings.size(); ++i) {
 				for (uint32_t j = 0; j < slices; ++j) {
-					const uint32_t a  = base + i * stride + j;
+					const uint32_t a = base + i * stride + j;
 					const uint32_t a1 = a + 1;
-					const uint32_t d  = a + stride;
+					const uint32_t d = a + stride;
 					const uint32_t d1 = d + 1;
 					if (rings[i].radius > 0.f)     b.triangle(a, a1, d);
 					if (rings[i + 1].radius > 0.f) b.triangle(a1, d1, d);
@@ -246,7 +246,7 @@ namespace roj {
 			const float h = height * 0.5f;
 
 			MeshBuilder b;
-			addLathe(b, { { +h, radius, 1.f, 0.f }, { -h, radius, 1.f, 0.f } }, slices);
+			addLathe(b, { { +h, radius, 1.f, 0.f },{ -h, radius, 1.f, 0.f } }, slices);
 			if (caps) {
 				addDisc(b, +h, radius, slices, true);
 				addDisc(b, -h, radius, slices, false);
@@ -262,7 +262,7 @@ namespace roj {
 			const float ny = radius / len;
 
 			MeshBuilder b;
-			addLathe(b, { { +h, 0.f, nr, ny }, { -h, radius, nr, ny } }, slices);
+			addLathe(b, { { +h, 0.f, nr, ny },{ -h, radius, nr, ny } }, slices);
 			if (cap) addDisc(b, -h, radius, slices, false);
 			return b.build();
 		}
@@ -350,7 +350,6 @@ namespace roj {
 
 	entt::entity createMesh(entt::registry& reg, GfxMeshData mesh) {
 		const entt::entity e = reg.create();
-		roj::shapes::flipWinding(mesh);
 		reg.emplace<GfxMeshData>(e, std::move(mesh));   // on_construct uploads
 		return e;
 	}
@@ -364,7 +363,7 @@ namespace roj {
 	entt::entity createRenderable(entt::registry& reg, entt::entity meshEntity, entt::entity materialEntity) {
 		const entt::entity e = reg.create();
 		reg.emplace<GfxMeshInstance>(e, GfxMeshInstance{ meshEntity });
-		reg.emplace<GfxPbrMaterial>(e, reg.get<GfxPbrMaterial>( materialEntity ));
+		reg.emplace<GfxPbrMaterial>(e, reg.get<GfxPbrMaterial>(materialEntity));
 		return e;
 	}
 

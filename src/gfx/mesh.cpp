@@ -106,17 +106,6 @@ namespace roj {
             return true;
         }
 
-        void freeMesh(entt::registry& reg, entt::entity id) {
-            reg.remove<GfxBounds>(id);
-            const GfxMeshHandle* h = reg.try_get<GfxMeshHandle>(id);
-            if (!h) return;
-            if (bgfx::isValid(bgfx::VertexBufferHandle{ h->vbh }))
-                bgfx::destroy(bgfx::VertexBufferHandle{ h->vbh });
-            if (bgfx::isValid(bgfx::IndexBufferHandle{ h->ibh }))
-                bgfx::destroy(bgfx::IndexBufferHandle{ h->ibh });
-            reg.remove<GfxMeshHandle>(id);   // never leave a dangling handle behind
-        }
-
         // All validation happens BEFORE the first bgfx::alloc: memory handed out by
         // alloc but never passed to bgfx is leaked, so a late failure must not exist.
         void uploadMesh(entt::registry& reg, entt::entity id) {
@@ -185,17 +174,27 @@ namespace roj {
 
     } // anonymous namespace
 
+    // Here and not in GfxMeshData::on_destroy: reg.destroy(e) may take the handle away before the data, and then
+    // nobody would know the buffers any more.
+    void GfxMeshHandle::on_destroy(entt::registry& reg, entt::entity id) {
+        const GfxMeshHandle& h = reg.get<GfxMeshHandle>(id);
+        if (bgfx::isValid(bgfx::VertexBufferHandle{ h.vbh }))
+            bgfx::destroy(bgfx::VertexBufferHandle{ h.vbh });
+        if (bgfx::isValid(bgfx::IndexBufferHandle{ h.ibh }))
+            bgfx::destroy(bgfx::IndexBufferHandle{ h.ibh });
+    }
+
     void GfxMeshData::on_construct(entt::registry& reg, entt::entity id) {
         uploadMesh(reg, id);
     }
 
     void GfxMeshData::on_update(entt::registry& reg, entt::entity id) {
-        freeMesh(reg, id);
+        reg.remove<GfxBounds, GfxMeshHandle>(id);
         uploadMesh(reg, id);
     }
 
     void GfxMeshData::on_destroy(entt::registry& reg, entt::entity id) {
-        freeMesh(reg, id);
+        reg.remove<GfxBounds, GfxMeshHandle>(id);
     }
 
 }

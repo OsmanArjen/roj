@@ -114,20 +114,7 @@ namespace roj {
         kGfxViewCount
     };
 
-    // =================================================================================================================
-    // Inputs the application writes
-    // =================================================================================================================
-    struct GfxInit {
-        void* nwh = nullptr;
-        glm::ivec2 resolution{ 1280, 720 };
-        bgfx::RendererType::Enum type = bgfx::RendererType::Vulkan;
-        const char* shaderRoot = "../../../assets/shaders/compiled";
-    };
 
-    // A point of view and the rectangle its image lands in. This is the only description of a camera in the
-    // renderer: the application fills one in for the player (registry context), and every shadow cascade,
-    // spot light and cube face is one too.
-    // Only what cannot be derived is stored. Eye, forward axis, clip planes and frustum follow from the matrices.
     struct GfxView {
         glm::ivec2  origin{ 0 };                        // pixels from the top-left of `target`
         glm::ivec2  size{ 0 };
@@ -288,9 +275,6 @@ namespace roj {
         bgfx::TextureHandle prefiltered = BGFX_INVALID_HANDLE;   // specular, mip = roughness
     };
 
-    // =================================================================================================================
-    // Drawables
-    // =================================================================================================================
     struct GfxFrustum { glm::vec4 plane[6]; };
 
     // One thing to draw, as it is in the world. Only gfxPlaceViewModels makes any of it depend on who is looking.
@@ -416,7 +400,7 @@ namespace roj {
     // =================================================================================================================
     // Entry points
     // =================================================================================================================
-    bool gfxInitialize(entt::registry& reg, const GfxInit& init);
+    bool gfxInitialize(entt::registry& reg, const char* shaderRoot, bgfx::RendererType::Enum backend);
     void gfxSubmit(entt::registry& reg);
     void gfxShutdown(entt::registry& reg);
 }

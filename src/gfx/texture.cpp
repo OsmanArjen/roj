@@ -1,8 +1,14 @@
-#include "texture_impl.h"
+#include <gfx/resource/texture.h>
+
+#include <algorithm>
+#include <bgfx/bgfx.h>
+#include <bimg/bimg.h>
 #include <entt/entity/registry.hpp>
+
 #include <app/log.h>
+
 namespace roj {
-	namespace internal {
+    namespace {
         bgfx::TextureHandle createBgfxTexture(const std::shared_ptr<bimg::ImageContainer>& image) {
             if (!image)
                 return BGFX_INVALID_HANDLE;
@@ -11,7 +17,6 @@ namespace roj {
 
             if (img.m_offset != 0 || img.m_data == nullptr)
                 return BGFX_INVALID_HANDLE;
-
 
             const bgfx::Caps::Limits& limits = bgfx::getCaps()->limits;
             uint32_t fullChain = 1;
@@ -46,38 +51,23 @@ namespace roj {
                 return bgfx::createTexture3D(width, height, depth, hasMips, format, flags, mem);
             return bgfx::createTexture2D(width, height, hasMips, layers, format, flags, mem);
         }
+    }
 
-        // Loader: uploads the image and adds the handle.
-        void onImageConstruct(entt::registry& reg, entt::entity entity) {
-            const bgfx::TextureHandle handle = createBgfxTexture(reg.get<std::shared_ptr<bimg::ImageContainer>>(entity));
-            if (!bgfx::isValid(handle))
-                return;
-            reg.remove<bgfx::TextureHandle>(entity); // a stale one would otherwise be overwritten without being destroyed
-            reg.emplace<bgfx::TextureHandle>(entity, handle);
+    void GfxTextureData::on_construct(entt::registry& reg, entt::entity entity) {
+        const bgfx::TextureHandle handle = createBgfxTexture(reg.get<GfxTextureData>(entity).image);
+        if (!bgfx::isValid(handle)) {
+            logWrite(LogError, "Texture (entity %u): upload failed", unsigned(entt::to_entity(entity)));
+            return;
         }
+        reg.emplace<GfxTextureHandle>(entity, handle.idx);
+    }
 
-        void onImageDestroy(entt::registry& reg, entt::entity entity) {
-            reg.remove<bgfx::TextureHandle>(entity);
-        }
+    void GfxTextureData::on_destroy(entt::registry& reg, entt::entity entity) {
+        reg.remove<GfxTextureHandle>(entity);
+    }
 
-
-        void onTextureDestroy(entt::registry& reg, entt::entity entity) {
-            const bgfx::TextureHandle handle = reg.get<bgfx::TextureHandle>(entity);
-            if (bgfx::isValid(handle))
-                bgfx::destroy(handle);
-        }
-
-        bgfx::TextureHandle resolveTexture(entt::registry& reg, entt::entity e, bgfx::TextureHandle fallback) {
-            if (e == entt::null)
-                return fallback;
-            const bgfx::TextureHandle* t = reg.try_get<bgfx::TextureHandle>(e);
-            return (t && bgfx::isValid(*t)) ? *t : fallback;
-        }
-
-        bgfx::TextureHandle gfxCreateSolidTexture(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-            const uint8_t texel[4] = { r, g, b, a };
-            return bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8,
-                BGFX_TEXTURE_NONE, bgfx::copy(texel, sizeof(texel)));
-        }
-	}
+    void GfxTextureHandle::on_destroy(entt::registry& reg, entt::entity entity) {
+        const GfxTextureHandle& handle = reg.get<GfxTextureHandle>(entity);
+        if (handle.valid()) bgfx::destroy(bgfx::TextureHandle{ handle.idx });
+    }
 }

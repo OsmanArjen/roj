@@ -94,6 +94,35 @@ namespace roj {
 		return node;
 	}
 	
+	uint32_t animBuilderAddMask(AnimationGraph::Builder& builder, std::vector<float> boneWeights) {
+		AnimationGraph& graph = builder.graph;
+		graph.masks.push_back(std::move(boneWeights));
+		return static_cast<uint32_t>(graph.masks.size() - 1);
+	}
+
+	uint32_t animBuilderAddLayer(AnimationGraph::Builder& builder, uint32_t base, uint32_t overlay,
+		uint32_t mask, AnimationGraph::Value<float> weight) {
+		AnimationGraph& graph = builder.graph;
+		const uint32_t node = detail::nodeCount(builder);
+		const uint32_t first = static_cast<uint32_t>(graph.inputs.size());
+
+		// 1. refuse what evaluate can't handle
+		detail::checkValue(builder, weight);
+		if (base >= node || overlay >= node) detail::setError(builder, "layer node " + std::to_string(node) + " reads a node that wasn't added before it");
+		if (mask >= graph.masks.size()) detail::setError(builder, "layer node " + std::to_string(node) + " has no mask");
+
+		// 2. inputs: always base first, then overlay
+		for (const uint32_t input : { base, overlay }) {
+			graph.inputs.push_back(input);
+			graph.inputBlendPoints.push_back({});   // unused, but must stay as long as inputs
+		}
+
+		// 3. the node, and its own data
+		graph.nodes.push_back({ AnimationGraph::NodeData::Layer, static_cast<uint32_t>(graph.layers.size()), entt::null,
+			{ first, static_cast<uint32_t>(graph.inputs.size()) } });
+		graph.layers.push_back({ weight, mask });
+		return node;
+	}
 
 	bool animBuilderBuild(AnimationGraph::Builder& builder, uint32_t root, AnimationGraph& graph) {
 		if (root >= detail::nodeCount(builder)) detail::setError(builder, "the root was never added");

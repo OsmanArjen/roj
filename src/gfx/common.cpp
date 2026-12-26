@@ -6,7 +6,6 @@
 #include <bx/file.h>
 #include <bx/readerwriter.h>
 
-#include "internal/texture_impl.h" // internal: gfxCreateSolidTexture
 
 namespace roj {
 
@@ -190,6 +189,13 @@ namespace roj {
         }
     }
 
+    namespace {
+        bgfx::TextureHandle createSolidTexture(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            const uint8_t texel[4] = { r, g, b, a };
+            return bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_NONE, bgfx::copy(texel, sizeof(texel)));
+        }
+    }
+
     bool gfxCreateResources(GfxResources& r, const char* root) {
         // every program is attempted even if an earlier one failed, so all failures are logged in one go
         bool ok = true;
@@ -201,8 +207,8 @@ namespace roj {
 #undef X
             // White stands for every missing texture except the normal map: with no texture, a material's factor is used
             // as is (glTF), and occlusion / ssao / bloom do nothing.
-            r.fallback.white = internal::gfxCreateSolidTexture(255, 255, 255, 255);
-        r.fallback.normal = internal::gfxCreateSolidTexture(128, 128, 255, 255);
+            r.fallback.white = createSolidTexture(255, 255, 255, 255);
+        r.fallback.normal = createSolidTexture(128, 128, 255, 255);
 
         r.triangle = createFullscreenTriangle();
         return ok && bgfx::isValid(r.triangle);

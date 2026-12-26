@@ -1,12 +1,10 @@
-#include <algorithm>
 #include <chrono>
-#include <cstring>
 #include <filesystem>
-#include <string>
-#include <thread>
 
 #include <entt/entity/registry.hpp>
 #include <entt/signal/dispatcher.hpp>
+#include <glm/gtc/constants.hpp>
+#include <glm/gtc/type_ptr.hpp>
 
 #include <app/clock.h>
 #include <app/input.h>
@@ -14,118 +12,102 @@
 
 #include <asset/model.h>
 #include <asset/resource.h>
-#include <asset/texture.h>
 
 #include <animation/animation.h>
+#include <animation/graph.h>
 
 #include <entity/camera.h>
+#include <entity/shapes.h>
 #include <entity/transform.h>
+#include <gfx/light.h>
 #include <gfx/renderer.h>
-#include <workbench/workbench.h>
+
 namespace fs = std::filesystem;
 
 namespace {
+    void buildLevel(entt::registry& reg) {
+        const fs::path models = "../../../assets/scene/map/models";   // from out/build/<preset>, like the shaders
+        const auto character = roj::resourceLoad<roj::ModelAsset>(reg, entt::hashed_string{ "character" }, roj::ModelImport{ models / "character.glb", models });
 
-    constexpr const char* kWindowTitle = "Roj Workbench";
-    constexpr const char* kDefaultAssetRoot = "C:\\Projects\\roj\\assets\\scene\\map";
-    constexpr int         kWindowWidth = 1920;
-    constexpr int         kWindowHeight = 1080;
-    constexpr float       kFixedHz = 60.0f;
-    constexpr auto        kResourceBudget = std::chrono::milliseconds(1);   // per-frame time for committing finished loads
-
-    void resourcesInit(entt::registry& reg) {
-        reg.ctx().emplace<tf::Executor>(std::max(2u, std::thread::hardware_concurrency()));
-        roj::resourceType<std::shared_ptr<bimg::ImageContainer>, fs::path>(reg).connect<&roj::loadTextureFile>();
-        roj::resourceType<std::shared_ptr<bimg::ImageContainer>, roj::EmbeddedTexture>(reg).connect<&roj::readEmbeddedTexture>();
-        roj::resourceType<roj::ModelAsset, roj::ModelImport>(reg).connect<&roj::importModel>();
-    }
-
-    // Window close, OS quit and the quit action all arrive as the same event.
-    void onQuitRequested(bool& quit, const roj::QuitRequested&) {
-        quit = true;
-    }
-
-    // The renderer follows the size of its view, but nothing tells bgfx that the window itself changed.
-    // This belongs next to bgfx::init in gfx/renderer.cpp, and the flags are the ones it uses there.
-    void onWindowResized(const roj::WindowResized& ev) {
-        if (ev.pixelSize.x <= 0 || ev.pixelSize.y <= 0) return;   // minimized
-        bgfx::SwapChain swapChain;
-        swapChain.width = uint32_t(ev.pixelSize.x);
-        swapChain.height = uint32_t(ev.pixelSize.y);
-        bgfx::reset(BGFX_RESET_VSYNC | BGFX_RESET_MAXANISOTROPY, &swapChain);
-    }
-
-    // Value of `--name value` or `--name=value`; empty if the option is absent.
-    std::string argValue(int argc, char** argv, const char* name) {
-        const std::size_t len = std::strlen(name);
-        for (int i = 1; i < argc; ++i) {
-            if (std::strcmp(argv[i], name) == 0)
-                return i + 1 < argc ? argv[i + 1] : std::string{};
-            if (std::strncmp(argv[i], name, len) == 0 && argv[i][len] == '=')
-                return argv[i] + len + 1;
+        for (float x : { -1.2f, 0.0f, 1.2f }) {
+            const auto guard = reg.create();
+            reg.emplace<roj::Transform>(guard, glm::vec3(x, 0, 0), glm::angleAxis(glm::pi<float>() + x * 0.5f, glm::vec3(0, 1, 0)));
+            reg.emplace<roj::ModelInstance>(guard, character);
         }
-        return {};
+
+        const auto floor = roj::spawn(reg, roj::shapes::box({ 12, 0.1f, 12 }), roj::makeColorMaterial({ 0.35f, 0.36f, 0.38f, 1 }));
+        reg.emplace<roj::Transform>(floor, glm::vec3(0, -0.05f, 0));
+
+        const auto sun = reg.create();
+        reg.emplace<roj::Transform>(sun, glm::vec3(0), glm::quat(glm::radians(glm::vec3(-50, 30, 0))));
+        reg.emplace<roj::GfxDirectionalLight>(sun);
+
+        reg.ctx().get<roj::Camera>().position = { 0, 1.1f, -3.6f };
     }
+
+    // The nodes exist now, so there is a Rig to animate. All guards share one graph: it plays the first clip.
+    void onModelReady(entt::registry& reg, const roj::ModelReady& ev) {
+        static entt::entity graph = entt::null;
+        if (graph == entt::null) {
+            const auto& scene = reg.get<roj::ModelScene>(reg.get<roj::ModelInstance>(ev.entity).asset);
+            roj::AnimationGraph::Builder builder;
+            const uint32_t clip = roj::animBuilderAddClip(builder, scene.animations[0]);
+            graph = reg.create();
+            roj::animBuilderBuild(builder, clip, reg.emplace<roj::AnimationGraph>(graph));
+        }
+        reg.emplace<roj::AnimationGraph::Instance>(reg.get<roj::ModelNodes>(ev.entity).root).graph = graph;
+    }
+
+    void onQuitRequested(bool& quit, const roj::QuitRequested&) { quit = true; }
 
 }  // namespace
 
-// Command line: --assets <dir>, the folder with maps/, models/ and textures/. Everything else is in the windows.
-int main(int argc, char** argv) {
-    roj::PlatformConfig pconfig;
-    pconfig.title = kWindowTitle;
-    pconfig.width = kWindowWidth;
-    pconfig.height = kWindowHeight;
+int main() {
+    entt::registry  registry;
+    roj::PlatformInit pconfig;
+    pconfig.title = "Roj";
+    pconfig.width = 1920;
+    pconfig.height = 1080;
     pconfig.mouseCaptured = false;
 
     roj::ClockInit cinit;
-    cinit.fixedHz = kFixedHz;
-
-    roj::GfxInit rinit;
-    entt::registry  registry;
+    cinit.fixedHz = 60.f;
 
     if (!roj::platformInit(registry, pconfig))
         return 1;
 
-    // platformInit put the dispatcher, window data and input data on the registry.
     auto& events = registry.ctx().get<entt::dispatcher>();
     const auto& native = registry.ctx().get<roj::NativeWindow>();
     const auto& window = registry.ctx().get<roj::WindowState>();
 
     bool quit = false;
     events.sink<roj::QuitRequested>().connect<&onQuitRequested>(quit);
-    events.sink<roj::WindowResized>().connect<&onWindowResized>();
+    events.sink<roj::ModelReady>().connect<&onModelReady>(registry);
 
-    rinit.nwh = native.window;
-    rinit.resolution = window.pixelSize;
-    if (!roj::gfxInitialize(registry, rinit)) {
+    if (!roj::gfxInitialize(registry, "../../../assets/shaders/compiled", bgfx::RendererType::Vulkan)) {
         roj::platformShutdown(registry);
         return 1;
     }
 
     roj::Clock& clock = registry.ctx().emplace<roj::Clock>();
-    registry.ctx().emplace<roj::Camera>();
     roj::clockInit(clock, cinit);
-    resourcesInit(registry);
 
-    const std::string assets = argValue(argc, argv, "--assets");
-    workbench::Workbench bench;
-    workbench::workbenchInit(bench, registry, assets.empty() ? fs::path(kDefaultAssetRoot) : fs::path(assets));
+    registry.ctx().emplace<roj::Camera>();
+    roj::assetInit(registry);
+    buildLevel(registry);
 
     while (!quit) {
         roj::clockTick(clock);
-        roj::platformPollEvents(registry);   // SDL -> InputState + queued events
-        events.update();                     // run handlers (platform commands, quit, ...)
-        roj::resourcesUpdate(registry, std::chrono::steady_clock::now() + kResourceBudget);
-        workbench::workbenchUpdate(bench, registry);   // opens what you asked for, moves the camera
+        roj::platformPollEvents(registry);
+        events.update();
+        roj::resourcesUpdate(registry, std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
         roj::animationUpdate(registry, clock.dt);
         roj::Transform::propagate(registry);
         roj::skinUpdate(registry);
 
-        workbench::workbenchDraw(bench, registry);     // the windows, and the GfxView the scene is drawn with
         roj::gfxSubmit(registry);
     }
 
-    workbench::workbenchShutdown(bench, registry);
     roj::gfxShutdown(registry);
     roj::platformShutdown(registry);
     return 0;

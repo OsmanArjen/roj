@@ -25,7 +25,7 @@ namespace roj {
         struct Instance;
         struct NodeData {
             enum Type : uint8_t {
-                Clip, BlendSpace
+                Clip, BlendSpace, Layer
             } type;
 
             uint32_t index;
@@ -62,15 +62,21 @@ namespace roj {
             float smoothing;
         };
 
+        struct LayerNode {
+            Value<float> weight;
+            uint32_t mask = entt::null;
+        };
+
         uint32_t version = 0;
         std::vector<NodeData> nodes;
         std::vector<ClipNode> clips;
         std::vector<BlendNode> blends;
+		std::vector<LayerNode> layers; 
         std::vector<float> defaultPinValues;                    // what instance.pinValues starts as: every pin, named or not
         entt::dense_map<entt::id_type, PinInfo> namedPins;      // only the pins the game can set
         std::vector<uint32_t> inputs;
         std::vector<glm::vec2> inputBlendPoints;
-
+        std::vector<std::vector<float>> masks;
         std::vector<uint32_t> order;
         uint32_t slotCount = 0;
 
@@ -102,8 +108,10 @@ namespace roj {
 
         uint32_t version = 0;
         uint32_t frame = 0;
+
         std::vector<std::uint32_t> scratchSlots;
         std::vector<float> scratchWeights;
+		std::vector<glm::quat> scratchRotations;
 
     };
 
@@ -150,7 +158,9 @@ namespace roj {
     uint32_t animBuilderAddClip(AnimationGraph::Builder& builder, entt::entity clip, bool loop = true);
     uint32_t animBuilderAddBlend(AnimationGraph::Builder& builder, AnimationGraph::Value<glm::vec2> point,
         const std::vector<AnimationGraph::Builder::Input>& inputs, float smoothing = 0.0f);
+    uint32_t animBuilderAddMask(AnimationGraph::Builder& builder, std::vector<float> boneWeights);
 
+    uint32_t animBuilderAddLayer(AnimationGraph::Builder& builder, uint32_t base, uint32_t overlay, uint32_t mask, AnimationGraph::Value<float> weight);
     // Writes the graph that ends in `root`. On a mistake it returns false, says why in builder.error and
     // leaves `graph` alone.
     bool animBuilderBuild(AnimationGraph::Builder& builder, uint32_t root, AnimationGraph& graph);

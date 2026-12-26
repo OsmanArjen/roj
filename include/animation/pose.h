@@ -31,5 +31,5 @@ namespace roj::detail {
     void poseSetIdentity(const PoseBuffer::MutableView& output);  
     void poseSampleClip(const PoseBuffer::MutableView& output, const Rig& rig, const AnimationClip& clip, float time);
 	void poseBlend(const PoseBuffer::MutableView& output, const PoseBuffer& buffer, std::span<const uint32_t> slots, std::span<const float> weights);
-
+    void poseLayer(const PoseBuffer::MutableView& output, const PoseBuffer& buffer, uint32_t baseSlot, uint32_t overlaySlot, std::span<const float> mask, float weight);
 }

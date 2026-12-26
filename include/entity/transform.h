@@ -17,8 +17,9 @@ namespace roj {
 		operator glm::mat4() const;
 		static void on_construct(entt::registry& reg, entt::entity entity);
 		static void on_update(entt::registry& reg, entt::entity entity);
+		static void on_destroy(entt::registry& reg, entt::entity entity);
 		static void propagate(entt::registry& reg);
-		static void attach(entt::registry& reg, entt::entity child, entt::entity parent);
+		static bool attach(entt::registry& reg, entt::entity child, entt::entity parent);
 		static bool insert(entt::registry& reg, entt::entity node, entt::entity child, entt::entity parent);
 	};
 
@@ -34,6 +35,7 @@ namespace roj {
 		uint16_t depth;
 
 		static void on_construct(entt::registry& reg, entt::entity entity);
+		static void on_destroy(entt::registry& reg, entt::entity entity);
 	};
 
 

@@ -9,7 +9,7 @@
 
 #include <entt/entity/registry.hpp>
 #include <entity/transform.h>
-#include "internal/texture_impl.h" // internal texture/material related functionality and resource loaders for textures.
+#include <gfx/resource/texture.h>
 
 namespace roj {
 
@@ -72,6 +72,11 @@ namespace roj {
             setVec4(r.uniforms.u_postParams, { caps->originBottomLeft ? -1.0f : 1.0f, caps->homogeneousDepth ? 1.0f : 0.0f, flag, 0.0f });
         }
 
+        bgfx::TextureHandle resolveTexture(entt::registry& reg, entt::entity e, bgfx::TextureHandle fallback) {
+            if (e == entt::null) return fallback;
+            const auto* t = reg.try_get<GfxTextureHandle>(e);
+            return t && t->valid() ? bgfx::TextureHandle{ t->idx } : fallback;
+        }
         bgfx::TextureHandle orWhite(const GfxResources& r, bgfx::TextureHandle t) { return bgfx::isValid(t) ? t : r.fallback.white; }
 
     } // anonymous namespace
@@ -158,7 +163,7 @@ namespace roj {
         // The parts of the material that decide alpha-test coverage; shared by the forward and the masked depth draws.
         void bindAlphaInputs(entt::registry& reg, const GfxResources& r, const GfxPbrMaterial& m) {
             const GfxUniforms& u = r.uniforms;
-            bgfx::setTexture(kStageAlbedo, u.u_albedo, internal::resolveTexture(reg, m.albedo, r.fallback.white));
+            bgfx::setTexture(kStageAlbedo, u.u_albedo, resolveTexture(reg, m.albedo, r.fallback.white));
             setVec4(u.u_baseColorFactor, m.baseColor);
             setVec4(u.u_alphaParams, { m.alphaCutoff, float(m.alphaMode), m.doubleSided ? 1.0f : 0.0f, 0.0f });
         }
@@ -167,10 +172,10 @@ namespace roj {
             const GfxUniforms& u = r.uniforms;
             const bgfx::TextureHandle white = r.fallback.white;
             bindAlphaInputs(reg, r, m);
-            bgfx::setTexture(kStageNormal, u.u_normal, internal::resolveTexture(reg, m.normal, r.fallback.normal));
-            bgfx::setTexture(kStageMetalRough, u.u_metallicroughness, internal::resolveTexture(reg, m.metallicRoughness, white));
-            bgfx::setTexture(kStageEmissive, u.u_emissive, internal::resolveTexture(reg, m.emissive, white));
-            bgfx::setTexture(kStageOcclusion, u.u_occlusion, internal::resolveTexture(reg, m.occlusion, white));
+            bgfx::setTexture(kStageNormal, u.u_normal, resolveTexture(reg, m.normal, r.fallback.normal));
+            bgfx::setTexture(kStageMetalRough, u.u_metallicroughness, resolveTexture(reg, m.metallicRoughness, white));
+            bgfx::setTexture(kStageEmissive, u.u_emissive, resolveTexture(reg, m.emissive, white));
+            bgfx::setTexture(kStageOcclusion, u.u_occlusion, resolveTexture(reg, m.occlusion, white));
             setVec4(u.u_emissiveFactor, glm::vec4(m.emissiveFactor, 0.0f));
             setVec4(u.u_materialParams, { m.metallicFactor, m.roughnessFactor, m.normalScale, m.occlusionStrength });
         }

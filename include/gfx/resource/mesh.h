@@ -55,13 +55,6 @@ namespace roj {
 		bool normalized;
 	};
 
-	// CPU-side mesh. Adding this component uploads it (GfxMeshData::on_construct);
-	// patching it re-uploads; removing it frees the GPU buffers. The CPU copy is not
-	// referenced after the upload, so it may be shrunk or cleared afterwards.
-	//
-	// Mapping notes (see mesh.cpp): the enums above are NOT bgfx's enums and are
-	// translated explicitly. bgfx has only 8 texcoord slots, so TexCoord8..15 are
-	// rejected with an error log instead of being cast into undefined territory.
 	struct GfxMeshData {
 		std::vector<GfxVertexAttribute> layout;
 		std::vector<std::byte> vertices;
@@ -74,16 +67,16 @@ namespace roj {
 
 	inline constexpr uint16_t kGfxInvalidIdx = UINT16_MAX;   // == bgfx::kInvalidHandle
 
-	// Present on an entity only while its buffers exist; removed when they are freed.
+
 	struct GfxMeshHandle {
 		uint16_t vbh{ kGfxInvalidIdx };
 		uint16_t ibh{ kGfxInvalidIdx };
 
 		bool valid() const { return vbh != kGfxInvalidIdx && ibh != kGfxInvalidIdx; }
+		static void on_destroy(entt::registry&, entt::entity);   // frees the buffers
 	};
 
-	// Bounding sphere of the mesh in its own space, added next to GfxMeshHandle at upload when the positions are
-	// 3+ floats. The renderer culls with it; a mesh without one is never culled.
+
 	struct GfxBounds { glm::vec3 center{ 0.0f }; float radius = 0.0f; };
 
 	struct GfxMeshInstance { entt::entity id; };

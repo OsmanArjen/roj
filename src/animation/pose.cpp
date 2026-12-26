@@ -111,4 +111,21 @@ namespace roj::detail {
 		for (glm::quat& rotation : std::span(output.rotations, output.jointCount))
 			rotation = glm::normalize(rotation);
 	}
+
+	void poseLayer(const PoseBuffer::MutableView& output, const PoseBuffer& buffer, uint32_t baseSlot, uint32_t overlaySlot, std::span<const float> mask, float weight) {
+		assert(mask.size() == output.jointCount && "mask must have one value per joint");
+		const auto base = poseAt(buffer, baseSlot);
+		const auto layer = poseAt(buffer, overlaySlot);
+		assert(base.jointCount == layer.jointCount && base.jointCount == output.jointCount);
+		if (!(weight > 0.0f)) {
+			poseCopy(output, base);
+			return;
+		}
+		for (std::uint32_t bone = 0; bone < output.jointCount; ++bone) {
+			const float alpha = mask[bone] * weight;
+			output.positions[bone] = glm::mix(base.positions[bone], layer.positions[bone], alpha);
+			output.rotations[bone] = nlerp(base.rotations[bone], layer.rotations[bone], alpha);
+			output.scales[bone] = glm::mix(base.scales[bone], layer.scales[bone], alpha);
+		}
+	}
 }

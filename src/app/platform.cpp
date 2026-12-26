@@ -9,6 +9,8 @@
 #include <entt/entity/registry.hpp>
 #include <entt/signal/dispatcher.hpp>
 
+#include <app/log.h>
+
 namespace roj {
 
     namespace {
@@ -18,33 +20,8 @@ namespace roj {
             SDL_Window* window = nullptr;
             SDL_WindowID windowId = 0;
             bool         wantMouseCapture = false;   // what the app WANTS; applied only while focused
-            SdlEventTap  eventTap;
             uint8_t      down[kMaxActions] = {};     // physical inputs currently holding each action
         };
-
-        // Raw SDL values straight into the table; no translation layer.
-        constexpr Binding kDefaultBindings[] = {
-            { InputSource::Key, SDL_SCANCODE_ESCAPE, ActQuit },
-            { InputSource::Key, SDL_SCANCODE_TAB,    ActToggleMouse },
-            { InputSource::Key, SDL_SCANCODE_F1,     ActToggleHud },
-            { InputSource::Key, SDL_SCANCODE_F2,     ActToggleStats },
-            { InputSource::Key, SDL_SCANCODE_F3,     ActToggleWireframe },
-            { InputSource::Key, SDL_SCANCODE_F4,     ActToggleVsync },
-            { InputSource::Key, SDL_SCANCODE_F5,     ActCycleMsaa },
-            { InputSource::Key, SDL_SCANCODE_F11,    ActToggleFullscreen },
-            { InputSource::Key, SDL_SCANCODE_P,      ActTogglePause },
-            { InputSource::Key, SDL_SCANCODE_W,      ActMoveForward },
-            { InputSource::Key, SDL_SCANCODE_S,      ActMoveBack },
-            { InputSource::Key, SDL_SCANCODE_A,      ActMoveLeft },
-            { InputSource::Key, SDL_SCANCODE_D,      ActMoveRight },
-            { InputSource::Key, SDL_SCANCODE_SPACE,  ActMoveUp },
-            { InputSource::Key, SDL_SCANCODE_LCTRL,  ActMoveDown },
-            { InputSource::Key, SDL_SCANCODE_LSHIFT, ActMoveFast },
-            { InputSource::MouseButton, SDL_BUTTON_LEFT,   ActPointerPrimary },
-            { InputSource::MouseButton, SDL_BUTTON_RIGHT,  ActPointerSecondary },
-            { InputSource::MouseButton, SDL_BUTTON_MIDDLE, ActPointerMiddle },
-        };
-        static_assert(sizeof(kDefaultBindings) / sizeof(kDefaultBindings[0]) <= kMaxBindings);
 
         void nativeWindowHandles(SDL_Window* window, void** outWindow, void** outDisplay) {
             const SDL_PropertiesID props = SDL_GetWindowProperties(window);
@@ -70,7 +47,7 @@ namespace roj {
         }
 
         template<typename Fn>
-        void forEachBit(ActionMask mask, Fn&& fn) {
+        void forEachBit(action_mask_t mask, Fn&& fn) {
             while (mask) {
                 fn(uint32_t(std::countr_zero(mask)));
                 mask &= mask - 1;
@@ -79,47 +56,44 @@ namespace roj {
 
         // -------------------------------------------------------- input translation
 
-        ActionMask actionsFor(const InputMap& map, InputSource source, uint32_t code) {
-            ActionMask actions = 0;
+        action_mask_t actionsFor(const InputMap& map, InputSource source, uint32_t code) {
+            action_mask_t actions = 0;
             for (uint32_t i = 0; i < map.count; ++i)
                 if (map.bindings[i].source == source && map.bindings[i].code == code)
                     actions |= map.bindings[i].action;
             return actions;
         }
 
-        // An action is "down" while at least one physical input holds it, so two
-        // keys bound to one action behave. Edges come from the event stream, so a
-        // press + release inside one frame is never lost.
-        void pressActions(entt::registry& reg, ActionMask actions) {
+        void pressActions(entt::registry& reg, action_mask_t actions) {
             auto& ps = reg.ctx().get<PlatformState>();
             auto& in = reg.ctx().get<InputState>();
-            auto& d = reg.ctx().get<entt::dispatcher>();
+            auto& dispatcher = reg.ctx().get<entt::dispatcher>();
             forEachBit(actions, [&](uint32_t bit) {
                 if (ps.down[bit]++ == 0) {
-                    const ActionMask a = ActionMask(1) << bit;
+                    const action_mask_t a = action_mask_t(1) << bit;
                     in.held |= a;
                     in.pressed |= a;
-                    d.enqueue(ActionPressed{ a });
+                    dispatcher.enqueue(ActionPressed{ a });
                 }
                 });
         }
 
-        void releaseActions(entt::registry& reg, ActionMask actions) {
+        void releaseActions(entt::registry& reg, action_mask_t actions) {
             auto& ps = reg.ctx().get<PlatformState>();
             auto& in = reg.ctx().get<InputState>();
-            auto& d = reg.ctx().get<entt::dispatcher>();
+            auto& dispatcher = reg.ctx().get<entt::dispatcher>();
             forEachBit(actions, [&](uint32_t bit) {
                 if (ps.down[bit] > 0 && --ps.down[bit] == 0) {
-                    const ActionMask a = ActionMask(1) << bit;
+                    const action_mask_t a = action_mask_t(1) << bit;
                     in.held &= ~a;
                     in.released |= a;
-                    d.enqueue(ActionReleased{ a });
+                    dispatcher.enqueue(ActionReleased{ a });
                 }
                 });
         }
 
         void feedInput(entt::registry& reg, InputSource source, uint32_t code, bool isDown) {
-            const ActionMask actions = actionsFor(reg.ctx().get<InputMap>(), source, code);
+            const action_mask_t actions = actionsFor(reg.ctx().get<InputMap>(), source, code);
             if (isDown)
                 pressActions(reg, actions);
             else
@@ -130,12 +104,12 @@ namespace roj {
         void releaseAll(entt::registry& reg) {
             auto& ps = reg.ctx().get<PlatformState>();
             auto& in = reg.ctx().get<InputState>();
-            auto& d = reg.ctx().get<entt::dispatcher>();
-            const ActionMask held = in.held;
+            auto& dispatcher = reg.ctx().get<entt::dispatcher>();
+            const action_mask_t held = in.held;
             std::memset(ps.down, 0, sizeof(ps.down));
             in.held = 0;
             in.released |= held;
-            forEachBit(held, [&](uint32_t bit) { d.enqueue(ActionReleased{ ActionMask(1) << bit }); });
+            forEachBit(held, [&](uint32_t bit) { dispatcher.enqueue(ActionReleased{ action_mask_t(1) << bit }); });
         }
 
         // ------------------------------------------------------------- window state
@@ -149,13 +123,14 @@ namespace roj {
 
         void setFocused(entt::registry& reg, bool focused) {
             auto& win = reg.ctx().get<WindowState>();
+            auto& dispatcher = reg.ctx().get<entt::dispatcher>();
             if (win.focused == focused)
                 return;
             win.focused = focused;
             if (!focused)
                 releaseAll(reg);
             applyMouseMode(reg);
-            reg.ctx().get<entt::dispatcher>().enqueue(WindowFocusChanged{ focused });
+            dispatcher.enqueue(WindowFocusChanged{ focused });
         }
 
         // ----------------------------------------------------- command handlers
@@ -204,7 +179,7 @@ namespace roj {
             auto& map = reg.ctx().get<InputMap>();
             auto& ps = reg.ctx().get<PlatformState>();
             auto& in = reg.ctx().get<InputState>();
-            auto& d = reg.ctx().get<entt::dispatcher>();
+            auto& dispatcher = reg.ctx().get<entt::dispatcher>();
 
             uint32_t out = 0;
             for (uint32_t i = 0; i < map.count; ++i) {
@@ -216,23 +191,11 @@ namespace roj {
             map.count = out;
 
             // Whatever was holding the unbound actions no longer counts.
-            const ActionMask wasHeld = in.held & ev.action;
+            const action_mask_t wasHeld = in.held & ev.action;
             forEachBit(ev.action, [&](uint32_t bit) { ps.down[bit] = 0; });
             in.held &= ~ev.action;
             in.released |= wasHeld;
-            forEachBit(wasHeld, [&](uint32_t bit) { d.enqueue(ActionReleased{ ActionMask(1) << bit }); });
-        }
-
-        // Actions the platform itself reacts to. Rebind or unbind them to change
-        // the keys; handle the resulting events elsewhere to change the behaviour.
-        void onActionPressed(entt::registry& reg, const ActionPressed& ev) {
-            auto& d = reg.ctx().get<entt::dispatcher>();
-            switch (ev.action) {
-            case ActQuit:             d.enqueue(QuitRequested{});      break;
-            case ActToggleMouse:      d.enqueue(ToggleMouseCapture{}); break;
-            case ActToggleFullscreen: d.enqueue(ToggleFullscreen{});   break;
-            default: break;
-            }
+            forEachBit(wasHeld, [&](uint32_t bit) { dispatcher.enqueue(ActionReleased{ action_mask_t(1) << bit }); });
         }
 
         template<typename Event, auto Handler>
@@ -246,7 +209,6 @@ namespace roj {
 
         void wireHandlers(entt::registry& reg, bool connect) {
             auto& d = reg.ctx().get<entt::dispatcher>();
-            listen<ActionPressed, &onActionPressed>(d, reg, connect);
             listen<SetMouseCapture, &onSetMouseCapture>(d, reg, connect);
             listen<ToggleMouseCapture, &onToggleMouseCapture>(d, reg, connect);
             listen<SetFullscreen, &onSetFullscreen>(d, reg, connect);
@@ -256,17 +218,17 @@ namespace roj {
             listen<UnbindAction, &onUnbindAction>(d, reg, connect);
         }
 
-    }
+	} // namespace
 
-    // ------------------------------------------------------------------ lifecycle
-
-    bool platformInit(entt::registry& reg, const PlatformConfig& cfg) {
+    bool platformInit(entt::registry& reg, const PlatformInit& cfg) {
         auto& ctx = reg.ctx();
         if (ctx.contains<PlatformState>())
             return false;   // already initialised
 
-        if (!SDL_Init(SDL_INIT_VIDEO))
+        if (!SDL_Init(SDL_INIT_VIDEO)) {
+            ROJ_LOG_ERROR("SDL_Init failed: %s", SDL_GetError());
             return false;
+        }
 
         SDL_WindowFlags flags = 0;
         if (cfg.resizable)         flags |= SDL_WINDOW_RESIZABLE;
@@ -275,6 +237,7 @@ namespace roj {
 
         SDL_Window* window = SDL_CreateWindow(cfg.title, cfg.width, cfg.height, flags);
         if (!window) {
+            ROJ_LOG_ERROR("SDL_CreateWindow failed: %s", SDL_GetError());
             SDL_Quit();
             return false;
         }
@@ -305,11 +268,7 @@ namespace roj {
         win.minimized = pw <= 0 || ph <= 0;
 
         ctx.emplace<InputState>();
-
-        auto& map = ctx.emplace<InputMap>();
-        if (cfg.defaultBindings)
-            for (const Binding& b : kDefaultBindings)
-                map.bindings[map.count++] = b;
+        ctx.emplace<InputMap>();
 
         applyMouseMode(reg);
         wireHandlers(reg, true);
@@ -333,25 +292,11 @@ namespace roj {
         SDL_Quit();
     }
 
-    void platformSleep(uint32_t ms) {
-        SDL_Delay(ms);
-    }
-
-    void platformSetEventTap(entt::registry& reg, SdlEventTap tap) {
-        reg.ctx().get<PlatformState>().eventTap = tap;
-    }
-
-    SDL_Window* platformSdlWindow(entt::registry& reg) {
-        return reg.ctx().get<PlatformState>().window;
-    }
-
-    // ----------------------------------------------------------------------- poll
-
     void platformPollEvents(entt::registry& reg) {
         auto& ps = reg.ctx().get<PlatformState>();
         auto& win = reg.ctx().get<WindowState>();
         auto& in = reg.ctx().get<InputState>();
-        auto& d = reg.ctx().get<entt::dispatcher>();
+        auto& dispatcher = reg.ctx().get<entt::dispatcher>();
 
         // Edges and deltas are per-frame; `held` persists (it is event-derived).
         in.pressed = 0;
@@ -363,16 +308,13 @@ namespace roj {
 
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            if (ps.eventTap)
-                ps.eventTap(ev);
-
             switch (ev.type) {
             case SDL_EVENT_QUIT:
-                d.enqueue(QuitRequested{});
+                dispatcher.enqueue(QuitRequested{});
                 break;
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 if (ev.window.windowID == ps.windowId)
-                    d.enqueue(QuitRequested{});
+                    dispatcher.enqueue(QuitRequested{});
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 if (ev.window.windowID == ps.windowId)
@@ -424,7 +366,7 @@ namespace roj {
             const glm::ivec2 size{ pw, ph };
             if (size != win.pixelSize) {
                 win.pixelSize = size;
-                d.enqueue(WindowResized{ size });
+                dispatcher.enqueue(WindowResized{ size });
             }
         }
 
@@ -432,7 +374,7 @@ namespace roj {
             || win.pixelSize.x <= 0 || win.pixelSize.y <= 0;
         if (minimized != win.minimized) {
             win.minimized = minimized;
-            d.enqueue(WindowMinimizedChanged{ minimized });
+            dispatcher.enqueue(WindowMinimizedChanged{ minimized });
         }
 
         float mx = 0.0f, my = 0.0f;

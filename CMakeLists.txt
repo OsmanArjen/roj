@@ -43,16 +43,14 @@ add_subdirectory(deps/glm)
 file(GLOB_RECURSE IMGUI_SRC
     "${CMAKE_CURRENT_SOURCE_DIR}/deps/imgui/*.cpp"
 )
-# The workbench's windows, sections, graphs and nodes register themselves: a file in the folder is all it takes.
-# Don't put them in a static library: nothing refers to them by name, so the linker would leave them out.
-file(GLOB_RECURSE WORKBENCH_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/workbench/*.cpp")
+
 add_compile_options(/bigobj)
 
 add_executable(ROJ
     ${IMGUI_SRC}
     deps/stb/stb_image.cpp
     src/gfx/mesh.cpp
-    src/gfx/internal/texture_impl.cpp
+    src/gfx/texture.cpp
     src/gfx/renderer.cpp
     src/gfx/lighting.cpp
     src/gfx/environment.cpp
@@ -62,6 +60,7 @@ add_executable(ROJ
     src/app/platform.cpp
     src/app/log.cpp
     src/asset/scene.cpp
+    src/asset/texture.cpp
     src/asset/import.cpp
     src/entity/transform.cpp
     src/entity/shapes.cpp
@@ -72,7 +71,7 @@ add_executable(ROJ
     src/animation/graph.cpp
     src/animation/pose.cpp
     src/physics/jolt.cpp
-    ${WORKBENCH_SRC}
+    
     src/main.cpp)
 
 target_include_directories(ROJ

@@ -3,9 +3,16 @@
 namespace roj
 {
 	namespace {
-		// Pre-order walk over `root` and all of its descendants, following the
-		// first-child (target) / next-sibling (successor) links. Never leaves root's subtree.
-		// `visit(e)` returns false to skip e's children.
+		template<typename Nodes>
+		bool in_subtree(Nodes& nodes, entt::entity node, entt::entity root) {
+			if (node == root) return true;
+			for (entt::entity it = node; it != entt::null; it = nodes.get(it).source) {
+				if (it == root)
+					return true;
+			}
+			return false;
+		}
+
 		template<typename Nodes, typename Visit>
 		void walk_subtree(Nodes& nodes, entt::entity root, Visit visit) {
 			entt::entity it = root;
@@ -25,7 +32,6 @@ namespace roj
 			}
 		}
 
-		// Removes `e` from its parent's child list. Keeps e's own children.
 		template<typename Nodes>
 		void unlink(Nodes& nodes, entt::entity e) {
 			auto& n = nodes.get(e);
@@ -43,7 +49,6 @@ namespace roj
 			n.source = n.predecessor = n.successor = entt::null;
 		}
 
-		// Appends an already-unlinked `child` as the last child of `parent`.
 		template<typename Nodes>
 		void append_child(Nodes& nodes, entt::entity parent, entt::entity child) {
 			auto& p = nodes.get(parent);
@@ -64,9 +69,6 @@ namespace roj
 			}
 		}
 
-		// Sets lineage/depth on `root` and recomputes them for every descendant.
-		// Required after any re-parenting: propagate() sorts by (lineage, depth), so a stale
-		// value anywhere in the subtree can make a child get processed before its parent.
 		template<typename Nodes>
 		void relabel_subtree(Nodes& nodes, entt::entity root, uint16_t lineage, uint16_t depth) {
 			walk_subtree(nodes, root, [&](entt::entity e) {
@@ -83,17 +85,6 @@ namespace roj
 				return true;
 				});
 		}
-
-		// Flags `root` and its whole subtree as dirty, without relying on the
-		// "dirty parent => dirty children" invariant (which a structural change can break).
-		template<typename Nodes, typename Flags>
-		void mark_subtree(Nodes& nodes, Flags& dirty, entt::entity root) {
-			walk_subtree(nodes, root, [&](entt::entity e) {
-				if (!dirty.contains(e))
-					dirty.emplace(e);
-				return true;
-				});
-		}
 	}
 
 	Transform::operator glm::mat4() const {
@@ -106,12 +97,14 @@ namespace roj
 		reg.emplace<Transform::ChangeFlag>(entity);
 	}
 
+	void Transform::on_destroy(entt::registry& reg, entt::entity entity) {
+		reg.remove<Transform::ChangeFlag, Transform::Node, GlobalMatrix>(entity);
+	}
+
 	void Transform::on_update(entt::registry& reg, entt::entity entity) {
 		auto& nodes = reg.storage<Transform::Node>();
 		auto& dirty = reg.storage<Transform::ChangeFlag>();
 
-		// A dirty node always has a fully dirty subtree, so skip that subtree
-		// (but keep visiting the rest of the walk).
 		walk_subtree(nodes, entity, [&](entt::entity e) {
 			if (dirty.contains(e))
 				return false;
@@ -120,11 +113,16 @@ namespace roj
 			});
 	}
 
-	void Transform::attach(entt::registry& reg, entt::entity child, entt::entity parent) {
+	bool Transform::attach(entt::registry& reg, entt::entity child, entt::entity parent) {
 		auto& nodes = reg.storage<Transform::Node>();
 
-		unlink(nodes, child);
+		if (!nodes.contains(child) || (parent != entt::null && !nodes.contains(parent)))
+			return false;
 
+		if (in_subtree(nodes, parent, child)) 
+			return false;
+
+		unlink(nodes, child);
 		if (parent != entt::null) {
 			append_child(nodes, parent, child);
 			const auto& parentNode = nodes.get(parent);
@@ -135,33 +133,27 @@ namespace roj
 		}
 
 		reg.patch<Transform>(child);
+		return true;
 	}
 
 	bool Transform::insert(entt::registry& reg, entt::entity node, entt::entity child, entt::entity parent) {
 		auto& nodes = reg.storage<Transform::Node>();
 		auto& dirty = reg.storage<Transform::ChangeFlag>();
 
-		// --- validate (contains() is false for entt::null) ---
-		if (node == parent || node == child)
+		if (node == child)
 			return false;
 		if (!nodes.contains(node) || !nodes.contains(parent) || !nodes.contains(child))
 			return false;
 		if (nodes.get(child).source != parent)
 			return false;
+		if (in_subtree(nodes, parent, node))
+			return false;
 
-		// If `node` is an ancestor of `parent`, moving it below `parent` would create a cycle.
-		for (entt::entity a = nodes.get(parent).source; a != entt::null; a = nodes.get(a).source) {
-			if (a == node)
-				return false;
-		}
-
-		// --- relink ---
-		unlink(nodes, node); // may change child's siblings (if node was one), so read child's links afterwards
+		unlink(nodes, node); 
 
 		auto& n = nodes.get(node);
 		auto& c = nodes.get(child);
 
-		// node takes child's slot in parent's child list
 		n.source = parent;
 		n.predecessor = c.predecessor;
 		n.successor = c.successor;
@@ -172,14 +164,16 @@ namespace roj
 		if (n.successor != entt::null)
 			nodes.get(n.successor).predecessor = node;
 
-		// child (with its subtree) moves under node
+
 		append_child(nodes, node, child);
 
-		// --- fix up derived data ---
 		const auto& parentNode = nodes.get(parent);
 		relabel_subtree(nodes, node, parentNode.lineage, static_cast<uint16_t>(parentNode.depth + 1));
-		mark_subtree(nodes, dirty, node);
-
+		walk_subtree(nodes, node, [&](entt::entity e) { // structural changes do not get to skip branches.
+			if (!dirty.contains(e))
+				dirty.emplace(e);
+			return true;
+			});
 		return true;
 	}
 
@@ -189,6 +183,13 @@ namespace roj
 		Transform::Node* parent = reg.try_get<Transform::Node>(node.source);
 		node.lineage = parent ? parent->lineage : nTree++;
 		node.depth = parent ? parent->depth + 1 : 0;
+	}
+
+	void Transform::Node::on_destroy(entt::registry& reg, entt::entity entity) {
+		auto& nodes = reg.storage<Transform::Node>();
+		while (nodes.get(entity).target != entt::null)
+			reg.destroy(nodes.get(entity).target);
+		unlink(nodes, entity);
 	}
 
 	void Transform::propagate(entt::registry& reg) {

@@ -59,6 +59,8 @@ namespace roj {
         std::vector<std::string> names, 
         std::vector<SkinJoint> skinJoints);
     size_t rigFindNode(const Rig& rig, std::string_view name);
+    std::vector<float> rigCreateMask(const Rig& rig, size_t targetNode, float maskedWeight = 0.0f, float unmaskedWeight = 1.0f);
+    std::vector<float> rigCreateMask(const Rig& rig, std::string_view targetNode, float maskedWeight = 0.0f, float unmaskedWeight = 1.0f);
     entt::entity animationFindClip(const entt::registry& reg, std::string_view name);
     void animationUpdate(entt::registry& reg, float dt);
     void skinUpdate(entt::registry& reg);

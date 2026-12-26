@@ -1,21 +1,21 @@
 #include <gfx/renderer.h>
 #include <bgfx/defines.h>
+#include <app/platform.h>
 #include <app/log.h>
-
-#include <bimg/bimg.h>
+#include <entity/camera.h>
 #include <entt/entity/registry.hpp>
-#include "internal/texture_impl.h"   // internal: image / texture registry hooks
+#include <entt/signal/dispatcher.hpp>
+#include <glm/gtc/type_ptr.hpp>
 
-// The composition root: owns the renderer's context variables and wires the passes together.
+#include <gfx/resource/mesh.h>
+#include <gfx/resource/texture.h>
+
 namespace roj {
 
     namespace {
-
+        constexpr auto kResetFlags = BGFX_RESET_VSYNC | BGFX_RESET_MAXANISOTROPY;   // no MSAA: scene renders to non-MSAA HDR targets, FXAA does the rest
         bool createRenderer(entt::registry& reg, const char* shaderRoot) {
             auto& ctx = reg.ctx();
-
-            // Add everything before holding references: adding to the context can move what is already in it.
-            // emplace keeps a value that is already there, e.g. settings the application provided.
             ctx.emplace<GfxSettings>();
             ctx.emplace<GfxView>();             // the camera: the application writes it
             ctx.emplace<GfxEnvironment>();
@@ -49,24 +49,31 @@ namespace roj {
             ctx.erase<GfxSettings>();
         }
 
+        void onWindowResized(const roj::WindowResized& ev) {
+            if (ev.pixelSize.x <= 0 || ev.pixelSize.y <= 0) return;   // minimized
+            bgfx::SwapChain swapChain;
+            swapChain.width = uint32_t(ev.pixelSize.x);
+            swapChain.height = uint32_t(ev.pixelSize.y);
+            bgfx::reset(kResetFlags, &swapChain);
+        }
     } // anonymous namespace
 
-    // =================================================================================================================
-    // Entry points
-    // =================================================================================================================
-    bool gfxInitialize(entt::registry& reg, const GfxInit& gi) {
+    bool gfxInitialize(entt::registry& reg, const char* shaderRoot, bgfx::RendererType::Enum backend) {
+        auto& events = reg.ctx().emplace<entt::dispatcher>();
+        auto& winstate = reg.ctx().get<roj::WindowState>();
+        auto& nativewin = reg.ctx().get<roj::NativeWindow>();
         bgfx::Init bi{};
-        bi.type = gi.type;
-        bi.swapChain.width = gi.resolution.x;
-        bi.swapChain.height = gi.resolution.y;
-        bi.swapChain.nwh = gi.nwh;
-        bi.reset = BGFX_RESET_VSYNC | BGFX_RESET_MAXANISOTROPY;   // no MSAA: scene renders to non-MSAA HDR targets, FXAA does the rest
+        bi.type = backend;
+        bi.swapChain.width = winstate.pixelSize.x;
+        bi.swapChain.height = winstate.pixelSize.y;
+        bi.swapChain.nwh = nativewin.window;
+        bi.reset = kResetFlags;   // no MSAA: scene renders to non-MSAA HDR targets, FXAA does the rest
         if (!bgfx::init(bi)) {
             logWrite(LogError, "bgfx::init failed");
             return false;
         }
 
-        bool ok = createRenderer(reg, gi.shaderRoot);
+        bool ok = createRenderer(reg, shaderRoot);
         if (ok && !gfxBakeEnvironment(reg.ctx().get<GfxEnvironment>(), reg.ctx().get<GfxResources>(), kGfxViewShadow)) {
             logWrite(LogError, "environment bake failed");
             ok = false;
@@ -77,30 +84,22 @@ namespace roj {
             return false;
         }
 
-        reg.on_construct<std::shared_ptr<bimg::ImageContainer>>().connect<&internal::onImageConstruct>();
-        reg.on_destroy<std::shared_ptr<bimg::ImageContainer>>().connect<&internal::onImageDestroy>();
-        reg.on_destroy<bgfx::TextureHandle>().connect<&internal::onTextureDestroy>();
+        events.sink<roj::WindowResized>().connect<&onWindowResized>();
         return true;
     }
 
-    // The frame. Read top to bottom:
-    //
-    //   pass          seen from       reads                              writes
-    //   shadows       shadow views    casters                            lighting.shadowAtlas
-    //   clusters      camera          lighting.lightBuffer               lighting.clusterBuffer      (compute)
-    //   depth         camera          opaque                             depth
-    //   ssao          camera          depth                              ao (aoScratch in between)
-    //   opaque        camera          lighting, environment, ao, depth   hdr
-    //   sky           camera          environment cube, depth            hdr
-    //   transparent   camera          lighting, environment, depth       hdr
-    //   exposure      -               hdr                                exposure (1x1)
-    //   bloom         -               hdr                                bloom[0..]
-    //   tonemap       -               hdr, bloom[0], exposure            ldr
-    //   present       camera's rect   ldr                                camera.target
     void gfxSubmit(entt::registry& reg) {
         auto& ctx = reg.ctx();
-        const GfxView& camera = ctx.get<GfxView>();
-        if (camera.size.x <= 0 || camera.size.y <= 0) return;                // minimized
+        const auto& camera = ctx.get<roj::Camera>();
+        const auto& window = ctx.get<roj::WindowState>();
+        auto& mainView = ctx.get<roj::GfxView>();
+        mainView.origin = glm::ivec2(0);
+        mainView.size = window.minimized ? glm::ivec2(0) : window.pixelSize;
+        if (mainView.size.x <= 0 || mainView.size.y <= 0) return;
+
+        roj::cameraViewMatrix(camera, glm::value_ptr(mainView.view));
+        roj::cameraProjMatrix(camera, float(mainView.size.x) / float(mainView.size.y), bgfx::getCaps()->homogeneousDepth, glm::value_ptr(mainView.projection));
+
 
         const GfxSettings& s = ctx.get<GfxSettings>();
         const GfxResources& r = ctx.get<GfxResources>();
@@ -109,33 +108,33 @@ namespace roj {
         GfxExposure& exposure = ctx.get<GfxExposure>();
         GfxTargets& t = ctx.get<GfxTargets>();
 
-        if (t.size != camera.size) {                                         // first use and resize
+        if (t.size != mainView.size) {                                         // first use and resize
             exposure.valid = false;                                          // the adapted value belongs to the old frame
-            if (!gfxCreateTargets(t, camera.size)) {
+            if (!gfxCreateTargets(t, mainView.size)) {
                 logWrite(LogError, "render targets failed");
                 return;
             }
         }
 
         // ---- what to draw
-        gfxPrepareLights(reg, camera, s.lighting, s.sky, lighting);
+        gfxPrepareLights(reg, mainView, s.lighting, s.sky, lighting);
         std::vector<GfxDrawable> drawables;
         gfxGatherDrawables(reg, drawables);
-        gfxPlaceViewModels(camera, drawables);
+        gfxPlaceViewModels(mainView, drawables);
         GfxDrawLists lists;
-        gfxBuildDrawLists(camera, drawables, lists);
+        gfxBuildDrawLists(mainView, drawables, lists);
 
         // ---- the pipeline. The scene is rendered offscreen, from the camera's point of view
-        const GfxView depthView = gfxOffscreen(camera, t.depthFb);
-        const GfxView hdrView = gfxOffscreen(camera, t.hdrFb);
+        const GfxView depthView = gfxOffscreen(mainView, t.depthFb);
+        const GfxView hdrView = gfxOffscreen(mainView, t.hdrFb);
         const bgfx::TextureHandle none = BGFX_INVALID_HANDLE;
 
         for (size_t i = 0; i < lighting.shadowViews.size(); ++i)
             gfxPassDepth(reg, r, lighting.shadowViews[i], lists.casters, bgfx::ViewId(kGfxViewShadow + i), "shadow");
-        gfxPassClusterLights(r, camera, lighting, kGfxViewClusters);
+        gfxPassClusterLights(r, mainView, lighting, kGfxViewClusters);
         gfxPassDepth(reg, r, depthView, lists.opaque, kGfxViewDepth, "depth prepass");
         if (s.ssao.enabled)
-            gfxPassSSAO(r, s.ssao, camera, t.depth, t.ao, t.aoScratch, kGfxViewSsao);
+            gfxPassSSAO(r, s.ssao, mainView, t.depth, t.ao, t.aoScratch, kGfxViewSsao);
 
         gfxPassOpaque(reg, r, hdrView, { lighting, env, s.ssao.enabled ? t.ao.tex : none }, lists.opaque, kGfxViewOpaque);
         if (s.sky.enabled)
@@ -146,7 +145,7 @@ namespace roj {
         if (s.exposure.automatic)
             gfxPassAutoExposure(r, s.exposure, t.hdr, exposure, kGfxViewExposure);
         if (s.bloom.enabled)
-            gfxPassBloom(r, s.bloom, t.hdr, camera.size, t.bloom, kGfxViewBloom);
+            gfxPassBloom(r, s.bloom, t.hdr, mainView.size, t.bloom, kGfxViewBloom);
 
         const GfxTonemapInputs tonemap{
             t.hdr,
@@ -155,13 +154,14 @@ namespace roj {
             s.exposure.automatic ? exposure.target.tex : none,
         };
         gfxPassTonemap(r, s.tonemap, tonemap, t.ldr, kGfxViewTonemap);
-        gfxPassPresent(r, s.present, camera, t.ldr.tex, kGfxViewFxaa);
+        gfxPassPresent(r, s.present, mainView, t.ldr.tex, kGfxViewFxaa);
 
         bgfx::frame();
     }
 
     void gfxShutdown(entt::registry& reg) {
         reg.clear<roj::GfxMeshData>();
+        reg.clear<roj::GfxTextureData>();
         destroyRenderer(reg);
         bgfx::shutdown();
     }

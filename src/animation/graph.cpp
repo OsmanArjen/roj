@@ -122,6 +122,12 @@ namespace roj {
 				detail::blendSpaceWeights(detail::readValue(instance, blend.point), points, inputWeights);
 
 			} break;
+			case AnimationGraph::NodeData::Layer: {
+				auto& layer = graph.layers[nodeData.index];
+				float weight = std::clamp(detail::readValue(instance, layer.weight), 0.0f, 1.0f);
+				inputWeights[0] = 1.0f;
+				inputWeights[1] = weight;
+			} break;
 			}
 
 			for (std::size_t i = 0; i < nodeData.inputRange.second - nodeData.inputRange.first; ++i) {
@@ -155,6 +161,12 @@ namespace roj {
 				}
 				if (instance.scratchSlots.empty()) detail::poseSetRest(output, rig);	// nothing has set the weights
 				else detail::poseBlend(output, instance.poses, instance.scratchSlots, instance.scratchWeights);
+			} break;
+			case AnimationGraph::NodeData::Layer: {
+				const float weight = instance.inputWeights[nodeData.inputRange.first + 1];
+				const auto& layerNode = graph.layers[nodeData.index];
+				const std::vector<float>& mask = graph.masks[layerNode.mask];
+				detail::poseLayer(output, instance.poses, graph.nodes[graph.inputs[nodeData.inputRange.first]].slot, graph.nodes[graph.inputs[nodeData.inputRange.first + 1]].slot, mask, weight);
 			} break;
 			}
 		}

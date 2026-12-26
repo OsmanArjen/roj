@@ -33,6 +33,24 @@ namespace roj {
                 return i;
         return entt::null;
     }
+
+	std::vector<float> rigCreateMask(const Rig& rig, size_t targetNode, float maskedWeight, float unmaskedWeight) {
+		std::vector<float> mask(rig.nodes.size(), unmaskedWeight);
+		if (targetNode >= rig.nodes.size()) return mask;
+		mask[targetNode] = maskedWeight;
+		for (size_t i = targetNode + 1; i < rig.nodes.size(); ++i) {
+			const auto parent = rig.parents[i];
+			if (parent < rig.nodes.size() && mask[parent] == maskedWeight)
+				mask[i] = maskedWeight;
+		}
+		return mask;
+	}
+
+	std::vector<float> rigCreateMask(const Rig& rig, std::string_view targetNode, float maskedWeight, float unmaskedWeight) {
+		size_t index = rigFindNode(rig, targetNode);
+		return rigCreateMask(rig, index, maskedWeight, unmaskedWeight);
+	}
+
     entt::entity animationFindClip(const entt::registry& reg, std::string_view name) {
         for (const auto [entity, clip] : reg.view<const AnimationClip>().each())
             if (clip.name == name)
